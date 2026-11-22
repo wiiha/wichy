@@ -67,7 +67,7 @@ class TaskAgentParameters(ParametersModel):
     )
     max_turns: Optional[int] = Field(
         None,
-        description="Maximum number of agentic turns (API round-trips) before stopping. Each turn is: agent calls tool, gets result, responds. Default: None (unlimited).",
+        description="Maximum number of agentic turns (one LLM API round-trip per turn; the final turn is tool-free; with max_turns=1 a tool-requesting reply still gets one tool-free wrap-up call).",
         gt=0,
         le=9007199254740991,
     )

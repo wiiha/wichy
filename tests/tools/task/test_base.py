@@ -109,11 +109,12 @@ def test_initial_system_prompt_no_turns_when_unlimited() -> None:
 @pytest.mark.parametrize(
     "max_turns,expected_remaining",
     [
-        (2, [0]),
-        (3, [1, 0]),
-        (4, [2, 1, 0]),
-        (6, [4, 3, 2, 1, 0]),
-        (10, [5, 4, 3, 2, 1, 0]),
+        (2, [1]),
+        (3, [2, 1]),
+        (4, [3, 2, 1]),
+        (6, [5, 4, 3, 2, 1]),
+        (7, [5, 4, 3, 2, 1]),
+        (10, [5, 4, 3, 2, 1]),
     ],
 )
 def test_the_loop_injects_one_reminder_per_late_turn(
@@ -124,6 +125,7 @@ def test_the_loop_injects_one_reminder_per_late_turn(
     assert _reminders(agent) == [
         f"You have {n} turns remaining for this task." for n in expected_remaining
     ]
+    assert all("You have 0 turns remaining" not in m for m in _reminders(agent))
 
 
 def test_the_loop_leaves_the_system_prompt_untouched() -> None:
@@ -143,3 +145,60 @@ def test_the_loop_leaves_the_system_prompt_untouched() -> None:
 
     assert agent.context()[0]["content"] == original
     assert _reminders(agent) != []
+
+
+_WARNING = "This is your last turn with tools available"
+
+
+def _turn_messages(agent: TaskAgent) -> list[str]:
+    return [
+        msg["content"]
+        for msg in agent.context()
+        if msg["role"] == "user"
+        and ("turns remaining" in msg["content"] or _WARNING in msg["content"])
+    ]
+
+
+def test_last_turn_warning_precedes_the_last_tool_enabled_call() -> None:
+    """The warning fires once, before the final tool-enabled call's reminder."""
+    agent = _drive(3)
+    messages = _turn_messages(agent)
+    assert messages[0].startswith(_WARNING)
+    assert sum(_WARNING in m for m in messages) == 1
+    assert messages == [
+        messages[0],
+        "You have 2 turns remaining for this task.",
+        "You have 1 turns remaining for this task.",
+    ]
+
+
+def test_last_turn_warning_absent_without_a_penultimate_turn() -> None:
+    """max_turns=2 has no separate last-tool-enabled turn, so no warning."""
+    agent = _drive(2)
+    assert all(_WARNING not in m for m in _turn_messages(agent))
+
+
+def test_single_turn_tool_call_falls_back_to_summary() -> None:
+    """max_turns=1 with a tool call still makes the tool-free final call."""
+    agent = _make_agent(1)
+    final = _response(with_tool_call=False)
+    final.message.content = "final answer"
+    responses = [_response(with_tool_call=True), final]
+    state = {"n": 0}
+    calls: list[Any] = []
+
+    def mock_call(*args: Any, **kwargs: Any) -> MagicMock:
+        calls.append(kwargs.get("tool_defs", args[1] if len(args) > 1 else None))
+        response = responses[state["n"]]
+        state["n"] += 1
+        return response
+
+    with patch("wichy.tools.task.base.call", side_effect=mock_call):
+        result = agent._process()
+
+    assert result == "final answer"
+    assert len(calls) == 2
+    assert calls[0] is not None
+    assert calls[1] is None
+    contents = [msg["content"] for msg in agent.context() if msg["role"] == "user"]
+    assert any("No more tool calls are allowed" in c for c in contents)

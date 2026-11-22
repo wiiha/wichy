@@ -501,6 +501,10 @@ class TaskAgent(AgentCore):
                         role=ROLE_USER,
                         content="No more tool calls are allowed. Provide your final answer.",
                     )
+                    if self._turns_used == 1:
+                        if self._killed.is_set():
+                            return _TASK_KILLED_RESULT
+                        return self._gen_summary()
                     break
                 elif not self._handle_tools(tools, response.message):
                     break
@@ -512,7 +516,10 @@ class TaskAgent(AgentCore):
                     return self._gen_summary()
 
                 # Penultimate round warning
-                if self._max_turns is not None and self._turns_used == self._max_turns:
+                if (
+                    self._max_turns is not None
+                    and self._turns_used == self._max_turns - 1
+                ):
                     warning = (
                         "This is your last turn with tools available. "
                         "The next turn will be tool-free and you must provide a final answer. "
@@ -522,7 +529,7 @@ class TaskAgent(AgentCore):
 
                 # Accumulating late reminders (cache-friendly)
                 if self._max_turns is not None:
-                    remaining = self._max_turns - self._turns_used
+                    remaining = self._max_turns - self._turns_used + 1
                     effective_threshold = min(
                         _TURNS_WARNING_THRESHOLD, max(2, self._max_turns - 1)
                     )
@@ -553,7 +560,7 @@ class TaskAgent(AgentCore):
 
                 self._emit_event(
                     "task_agent_llm_call_started",
-                    {"turn": self._turns_used + 1, "model_str": self.model_str},
+                    {"turn": self._turns_used, "model_str": self.model_str},
                 )
                 try:
                     response = call(
