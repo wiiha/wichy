@@ -5,7 +5,7 @@ check_command so the caller's existing except-clause (REPL or web chat)
 handles it exactly as a built-in command's exceptions.
 
 wichy.slash_commands imports these and re-exports them as
-ContextResetException / ContextDropException / BtwException so every
+ContextResetException / ContextDropException so every
 existing importer keeps working unchanged.
 """
 
@@ -37,16 +37,3 @@ class SlashContextDropException(Exception):
 
     def __str__(self) -> str:
         return self.message
-
-
-class SlashBtwException(Exception):
-    """Signals a sandboxed one-shot question raised from a slash hook."""
-
-    def __init__(self, question: str, model_str: str, btw_tools: list) -> None:
-        self.question = question
-        self.model_str = model_str
-        self.btw_tools = btw_tools
-        super().__init__(question)
-
-    def __str__(self) -> str:
-        return f"/btw: {self.question}"

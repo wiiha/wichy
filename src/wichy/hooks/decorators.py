@@ -636,7 +636,7 @@ def slash_command(
         HookResult.deny(msg) -- a blocked message is shown, command stops.
         Anything else -- the command is still consumed; nothing is shown.
 
-    Control exceptions (the context reset/drop, /btw, and EOF errors) raised
+    Control exceptions (the context reset/drop, and EOF errors) raised
     inside the handler propagate to the caller exactly as a built-in
     command's exceptions do.
 

@@ -12,7 +12,6 @@ from wichy.hooks import (
 )
 from wichy.hooks.executor import HookExecutor
 from wichy.hooks.slash_exceptions import (
-    SlashBtwException,
     SlashContextDropException,
     SlashContextResetException,
 )
@@ -225,20 +224,13 @@ class TestCustomCommandHooks:
         with pytest.raises(SlashContextResetException):
             run_command(command="/nuke", line="/nuke")
 
-    def test_drop_and_btw_control_exceptions_propagate(self):
+    def test_drop_control_exception_propagates(self):
         @slash_command("/dropit")
         def dropit(ctx):
             raise SlashContextDropException()
 
         with pytest.raises(SlashContextDropException):
             run_command(command="/dropit", line="/dropit")
-
-        @slash_command("/ask")
-        def ask(ctx):
-            raise SlashBtwException("what?", "model", [])
-
-        with pytest.raises(SlashBtwException):
-            run_command(command="/ask", line="/ask")
 
     def test_eof_propagates(self):
         @slash_command("/quit")

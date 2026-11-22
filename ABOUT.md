@@ -341,7 +341,6 @@ Conversations are stored as newline-delimited JSON (JSONL) in `.wichy/contexts/`
 
 | Command                  | Description                                           |
 | ------------------------ | ----------------------------------------------------- |
-| `/btw <question>`        | One-shot sandboxed question via a temporary RootAgent |
 | `/reset`                 | Wipe context completely                               |
 | `/compact`               | Summarize context (LLM-generated summary + compact)   |
 | `/drop`                  | Remove last message                                   |

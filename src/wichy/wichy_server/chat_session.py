@@ -10,7 +10,6 @@ from wichy.llm_backend import (
 from wichy.root_agent.root_agent import RootAgent
 from wichy.helpers.shutdown import shutdown_requested
 from wichy.slash_commands import (
-    BtwException,
     ContextDropException,
     ContextResetException,
     SlashCommandChecker,
@@ -108,11 +107,6 @@ class ChatSession:
                 continue
             except ContextDropException:
                 self.root_agent.drop_last_context_entry()
-                continue
-            except BtwException:
-                user_console.print(
-                    "[red bold]Error:[/red bold] Server mode does not support /btw command."
-                )
                 continue
             except LLMBackendContextLimitReached as e:
                 user_console.print(

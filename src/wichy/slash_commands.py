@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import ClassVar, TypeAlias
+from typing import TypeAlias
 
 from prompt_toolkit.completion import DynamicCompleter, NestedCompleter
 from rich.table import Table
@@ -9,7 +9,6 @@ from wichy.helpers.console import console
 from wichy.hooks.executor import HookExecutor
 from wichy.hooks.loader import hook_loader
 from wichy.hooks.registry import get_slash_commands, hook_registry
-from wichy.hooks.slash_exceptions import SlashBtwException as BtwException
 from wichy.hooks.slash_exceptions import (
     SlashContextDropException as ContextDropException,
 )
@@ -26,24 +25,8 @@ CommandHandler: TypeAlias = Callable[[str], str | None | Table]
 
 
 class SlashCommandChecker:
-    #: Tools available to the BTW sandbox agent. Override or extend this list
-    #: to give /btw commands access to specific tools.
-    BTW_TOOLS: ClassVar[list] = []
-
     def __init__(self, root_agent):
         self.root_agent = root_agent
-
-        def handle_btw(line: str) -> str | None:
-            """Handle /btw <question> - one-shot sandboxed question."""
-            parts = line.strip().split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                return "[BTW] Usage: /btw <question>"
-            question = parts[1].strip()
-            raise BtwException(
-                question=question,
-                model_str=self.root_agent.model_str,
-                btw_tools=list(self.BTW_TOOLS),
-            )
 
         def handle_exit(_line: str) -> str | None:
             raise EOFError
@@ -243,7 +226,6 @@ class SlashCommandChecker:
             return f"[green]Model changed:[/green] {old_model} → {new_model}"
 
         self._handlers: dict[str, CommandHandler] = {
-            "/btw": handle_btw,
             "/exit": handle_exit,
             "/logging": handle_logging,
             "/reset": handle_reset,
@@ -257,7 +239,6 @@ class SlashCommandChecker:
         }
 
         self._descriptions: dict[str, str] = {
-            "/btw": "One-shot sandboxed question (carries recent context)",
             "/exit": "Exit the REPL",
             "/logging": "Toggle logging on/off (or show current state)",
             "/reset": "Nuke the entire conversation context",
@@ -271,7 +252,6 @@ class SlashCommandChecker:
         }
 
         self._builtin_completions: dict = {
-            "/btw": None,
             "/logging": {
                 "on": None,
                 "off": None,
@@ -340,7 +320,7 @@ class SlashCommandChecker:
         """Run the built-in handler or the hook-registered command.
 
         Returns a (source, result) pair. Source is "builtin" or "hook".
-        Built-in handlers may raise control exceptions (reset/drop/btw/EOF);
+        Built-in handlers may raise control exceptions (reset/drop/EOF);
         those propagate untouched. Hook commands run through the executor,
         which also propagates control exceptions and isolates all others.
         """
@@ -422,7 +402,7 @@ class SlashCommandChecker:
 
         # 4. POST hooks fire only after normal completion. Control
         # exceptions from dispatch propagate before this point, so a
-        # handler raising (built-in reset/drop/btw/exit, or a hook raising
+        # handler raising (built-in reset/drop/exit, or a hook raising
         # one) means POST does not run.
         post = HookExecutor.run_slash_hooks(
             hook_type=HookType.POST_SLASH_COMMAND,

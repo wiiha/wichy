@@ -181,11 +181,11 @@ class TestReplNotice:
 
 
 class TestUnwrappedReplPathsGuarded:
-    """Ctrl+C during /btw, /reset (summary), /compact must behave like
+    """Ctrl+C during /reset (summary), /compact must behave like
     the main process() path: kill running tools instead of a raw
     KeyboardInterrupt escaping the REPL loop."""
 
-    def _make_repl_with_btw(self):
+    def _make_repl(self):
         """Minimal REPL instance with a stubbed root agent."""
         repl = object.__new__(repl_module.Repl)
         repl.root_agent = MagicMock()
@@ -194,36 +194,11 @@ class TestUnwrappedReplPathsGuarded:
         repl._print_killed_notice = MagicMock()
         return repl
 
-    def test_btw_process_runs_inside_guard(self):
-        repl = self._make_repl_with_btw()
-        repl._print_btw_prompt = MagicMock()
-
-        guard_calls = []
-        original_guard = repl_module.kill_registry.repl_interrupt_guard
-
-        def spy_guard(**kw):
-            guard_calls.append(kw)
-            return original_guard(**kw)
-
-        with patch.object(
-            repl_module.kill_registry, "repl_interrupt_guard", side_effect=spy_guard
-        ):
-            with patch.object(repl_module, "strip_thinking_content", lambda s: s):
-                with patch.object(
-                    repl_module,
-                    "RootAgent",
-                    return_value=MagicMock(process=MagicMock(return_value="btw resp")),
-                ):
-                    repl._run_btw("what?", "test/model", [])
-
-        assert len(guard_calls) == 1, "/btw LLM call ran outside the guard"
-        assert guard_calls[0].get("on_kill") is repl._print_killed_notice
-
     def test_reset_context_runs_inside_guard(self):
         # Drive the real run() loop: the prompt raises
         # ContextResetException (as /reset does), and reset_context runs
         # inside the guard on the exception path.
-        repl = self._make_repl_with_btw()
+        repl = self._make_repl()
         repl._print_user_prompt = MagicMock()
         repl._print_separator = MagicMock()
         repl.cmd_checker = MagicMock()

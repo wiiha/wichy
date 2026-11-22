@@ -40,9 +40,9 @@ def install_busy_observer() -> None:
     """Subscribe the busy indicator to agent turn boundaries.
 
     Safe to call repeatedly; only the first call registers. The observer fires
-    for every agent that runs a turn, including the side-channel agent behind
-    `/btw`, because "an agent is working" is true regardless of which agent it
-    is.
+    for every agent that runs a turn -- the root agent and any TaskAgent
+    sub-turns -- because "an agent is working" is true regardless of which
+    agent it is.
 
     `TaskAgent` turns are covered too, through the same ``turn_scope`` on the
     shared base class. Any observer that means "any turn" would otherwise be

@@ -332,7 +332,7 @@ class HookExecutor:
           never be rewritten this way.
         - SLASH_COMMAND (custom commands): chains HookResult.modify_output
           through ctx.output exactly like PRE_RESPONSE_TO_USER; a control
-          exception (context reset/drop, btw, EOF) raised by a hook
+          exception (context reset/drop, EOF) raised by a hook
           PROPAGATES OUT so the caller's existing except-clauses act on it;
           any other exception is isolated per hook and the run continues.
         - POST_SLASH_COMMAND: same output chaining starting from the
@@ -355,7 +355,6 @@ class HookExecutor:
             final chained output when any hook modified it, else None.
         """
         from .slash_exceptions import (
-            SlashBtwException,
             SlashContextDropException,
             SlashContextResetException,
         )
@@ -443,7 +442,6 @@ class HookExecutor:
             except (
                 SlashContextResetException,
                 SlashContextDropException,
-                SlashBtwException,
                 EOFError,
             ):
                 # Control exceptions propagate to the caller (REPL or web
