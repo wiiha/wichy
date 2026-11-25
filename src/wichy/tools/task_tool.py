@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from pydantic import Field
 
@@ -15,6 +15,7 @@ from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.errors import format_error
 from wichy.tools.kill_registry import current_record
 from wichy.tools.registry import get_all_tools
+from wichy.tool_manager import _matches_tool_patterns
 from wichy.tools.task import (
     TASK_AGENT_DEFS,
     TaskAgent,
@@ -185,7 +186,27 @@ assistant: "I'm going to use the Task tool to launch the greeting-responder agen
             return format_error(f"task has no subagent_type named {subagent_type}")
 
         # Get all tools from registry, excluding TaskAgentTool to prevent infinite recursion
-        tools = [t for t in get_all_tools() if t is not TaskAgentTool]
+        native_tools = [t for t in get_all_tools() if t is not TaskAgentTool]
+        tools: list[type[BaseTool] | BaseTool | Callable[[], BaseTool]] = list(
+            native_tools
+        )
+
+        try:
+            from wichy.mcp_host import get_mcp_manager
+
+            proxies = get_mcp_manager().discovered_tools()
+            patterns = list(agent_def.tools or []) + list(agent_def.not_tools or [])
+            if any(_matches_tool_patterns(p.name, patterns) for p in proxies):
+                native_names = {t.name.lower() for t in native_tools}
+                seen_proxy_names: set[str] = set()
+                for proxy in proxies:
+                    key = proxy.name.lower()
+                    if key in native_names or key in seen_proxy_names:
+                        continue
+                    seen_proxy_names.add(key)
+                    tools.append(proxy)
+        except Exception:
+            pass  # a task call must never fail because of MCP
 
         sa = TaskAgent(
             agent_definition=agent_def,

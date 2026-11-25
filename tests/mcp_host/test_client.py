@@ -1,5 +1,6 @@
 """Tests for MCP client."""
 
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -43,6 +44,33 @@ class FakeBridge:
             return self.run_sync_returns
 
         return MagicMock()
+
+
+class BlockingBridge(FakeBridge):
+    """A bridge whose run_sync blocks until explicitly released."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.second_active = threading.Event()
+        self.active = 0
+        self.max_active = 0
+
+    def run_sync(self, coro, timeout=60.0):
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        self.entered.set()
+        if self.active > 1:
+            self.second_active.set()
+
+        try:
+            if hasattr(coro, "close"):
+                coro.close()
+            self.release.wait(timeout=5.0)
+            return "blocked-call-result"
+        finally:
+            self.active -= 1
 
 
 def _mock_client(**methods):
@@ -233,6 +261,78 @@ class TestMCPClientCallTool:
         result = client.call_tool("echo", {"message": "hello"})
         assert "[MCP Error]" in result
         assert "Not connected" in result
+
+
+class TestMCPClientLocking:
+    """Test per-client serialization of call_tool and disconnect."""
+
+    def _make_client(self, bridge):
+        config = MCPServerConfigStdio(transport="stdio", command="python")
+        client = MCPClient("test", config, bridge=bridge)
+        client._client = _mock_client()
+        return client
+
+    def test_call_tool_calls_are_serialized(self):
+        """Two concurrent call_tool calls never overlap."""
+        bridge = BlockingBridge()
+        client = self._make_client(bridge)
+        results = []
+        started = [threading.Event(), threading.Event()]
+
+        def worker(index):
+            started[index].set()
+            results.append(client.call_tool("echo", {}))
+
+        first = threading.Thread(target=worker, args=(0,))
+        second = threading.Thread(target=worker, args=(1,))
+        first.start()
+        second.start()
+
+        assert started[0].wait(timeout=5.0)
+        assert started[1].wait(timeout=5.0)
+        assert bridge.entered.wait(timeout=5.0)
+
+        assert not bridge.second_active.wait(timeout=0.3)
+
+        bridge.release.set()
+        first.join(timeout=5.0)
+        second.join(timeout=5.0)
+
+        assert bridge.max_active == 1
+        assert results == ["blocked-call-result", "blocked-call-result"]
+
+    def test_disconnect_waits_for_in_flight_call(self):
+        """disconnect does not proceed while a call_tool is blocked in the bridge."""
+        bridge = BlockingBridge()
+        client = self._make_client(bridge)
+        disconnected = threading.Event()
+        disconnect_started = threading.Event()
+
+        def caller():
+            client.call_tool("echo", {})
+
+        def disconnecter():
+            disconnect_started.set()
+            client.disconnect()
+            disconnected.set()
+
+        call_thread = threading.Thread(target=caller)
+        call_thread.start()
+        assert bridge.entered.wait(timeout=5.0)
+
+        disconnect_thread = threading.Thread(target=disconnecter)
+        disconnect_thread.start()
+
+        assert disconnect_started.wait(timeout=5.0)
+        assert not disconnected.wait(timeout=0.3)
+        assert client._client is not None
+
+        bridge.release.set()
+        call_thread.join(timeout=5.0)
+        disconnect_thread.join(timeout=5.0)
+
+        assert disconnected.wait(timeout=5.0)
+        assert client._client is None
 
 
 class TestMCPClientFormatResult:

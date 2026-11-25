@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from pathlib import Path
 import sys
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 import fnmatch
 import threading
 
@@ -143,7 +143,9 @@ class TaskAgent(AgentCore):
         agent_definition: TaskAgentDefinitionBase,
         prompt: str,
         model: str,
-        all_tools_not_instantiated: list[type[BaseTool]],
+        all_tools_not_instantiated: list[
+            type[BaseTool] | BaseTool | Callable[[], BaseTool]
+        ],
         max_turns: Optional[int] = None,
     ):
         super().__init__()
@@ -169,7 +171,7 @@ class TaskAgent(AgentCore):
 
         tools: list[BaseTool] = []
         for t in all_tools_not_instantiated:
-            tools.append(t())
+            tools.append(t if isinstance(t, BaseTool) else t())
 
         allowed_tools = agent_definition.tools
         if allowed_tools is not None and len(allowed_tools) > 0:

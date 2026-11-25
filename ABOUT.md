@@ -1,4 +1,4 @@
-# Wichy — Agentic LLM Framework
+# Wichy -- Agentic LLM Framework
 
 Wichy is a **local-first agentic LLM framework** implementing Simon Willison's definition: _"An LLM agent runs tools in a loop to achieve a goal."_ It provides a REPL, a web chat interface, a server API, a comprehensive tool ecosystem, a skills system, lifecycle hooks, and support for multiple LLM backends.
 
@@ -43,7 +43,7 @@ wichy server --port 7891
 ### Agent Hierarchy
 
 ```
-AgentCore  (abstract base — shared tool execution logic)
+AgentCore  (abstract base -- shared tool execution logic)
   ├── RootAgent  (main REPL/session agent)
   │     process() → call LLM → handle_tools() → loop until done
   │
@@ -157,7 +157,7 @@ Each line is either a `"message"` entry (sent to the LLM) or a `"log"` entry (se
 
 ### Tool Registry
 
-Tools self-register via the `ToolMeta` metaclass — any class inheriting from `BaseTool` with a `name` is automatically added to the registry on import. No manual registration is needed.
+Tools self-register via the `ToolMeta` metaclass -- any class inheriting from `BaseTool` with a `name` is automatically added to the registry on import. No manual registration is needed.
 
 ```python
 # src/wichy/tools/my_tool.py
@@ -494,8 +494,8 @@ Environment variables:
 | -------------------------- | --------------------------- |
 | `WICHY_OLLAMA_BASE_URL`    | `http://localhost:11434/v1` |
 | `WICHY_LLAMA_CPP_BASE_URL` | `http://localhost:8080`     |
-| `OPEN_ROUTER_API_KEY`      | —                           |
-| `OPENAI_API_KEY`           | —                           |
+| `OPEN_ROUTER_API_KEY`      | --                           |
+| `OPENAI_API_KEY`           | --                           |
 
 ### Reasoning / Thinking Extraction
 
@@ -507,15 +507,15 @@ Reasoning content is extracted from the OpenAI SDK `model_extra` dict, checking 
 
 Wichy starts a Flask server on port 7891 (auto-incremented if busy) in a background daemon thread. Disable with `--no-server`.
 
-### Landing Page — `/`
+### Landing Page -- `/`
 
 Links to all available tool GUIs.
 
-### Chat — `/chat/`
+### Chat -- `/chat/`
 
-A web chat UI with history, verification/question handling, and send/steer endpoints. The chat web module proxies requests to the main server API. A status line above the message list polls the server event stream (`/server/api/events`) to show what the agent is doing in real time — thinking, calling tools, running task agents, awaiting approval, etc.
+A web chat UI with history, verification/question handling, and send/steer endpoints. The chat web module proxies requests to the main server API. A status line above the message list polls the server event stream (`/server/api/events`) to show what the agent is doing in real time -- thinking, calling tools, running task agents, awaiting approval, etc.
 
-### Notes Editor — `/tools/notes/`
+### Notes Editor -- `/tools/notes/`
 
 EasyMDE-based markdown editor for the user's notes.
 
@@ -528,7 +528,7 @@ EasyMDE-based markdown editor for the user's notes.
 | `POST /api/notes/set-scratchpad`   | Set or clear active scratchpad  |
 | `GET /api/scratchpad-status`       | Current scratchpad slug + title |
 
-### Context Editor — `/tools/context/`
+### Context Editor -- `/tools/context/`
 
 Live editing of the conversation context; syncs with REPL via file watching.
 
@@ -544,7 +544,7 @@ Live editing of the conversation context; syncs with REPL via file watching.
 | `POST /api/messages/<index>/truncate` | Truncate message                      |
 | `POST /api/messages/<index>/expand`   | Restore truncated message             |
 
-### Graph Editor — `/tools/graph/`
+### Graph Editor -- `/tools/graph/`
 
 Vis.js-based graph editor for node-edge visualization.
 
@@ -555,7 +555,7 @@ Vis.js-based graph editor for node-edge visualization.
 | `GET /api/load/<filename>` | Load a graph      |
 | `POST /api/save`           | Save graph        |
 
-### Data Explorer — `/tools/data/`
+### Data Explorer -- `/tools/data/`
 
 DuckDB-backed data explorer UI.
 
@@ -608,6 +608,34 @@ Wichy can act as an **MCP host**, connecting to MCP servers and exposing their t
 - An asyncio event loop runs in a daemon thread (`MCPAsyncBridge`) so synchronous Wichy code can call async MCP clients
 - Proxied tools inherit `needs_verification_in_api = True` by default and must opt out explicitly
 - Use `--no-mcp` to skip MCP discovery
+
+### MCP tools in task agents
+
+Task agents can use tools from configured MCP servers. They receive the same discovered proxies the root agent uses.
+
+Proxied tool names are prefixed with the configured server name: a server `render` exposing `list_services` appears as `render_list_services`; a server `test_render` exposing the same tool appears as `test_render_render_list_services`. Definition patterns must match the prefixed name.
+
+MCP tools are opt-in per definition. A task-agent definition receives MCP tools only if its `tools` or `not_tools` patterns reference at least one MCP tool name. Patterns are glob patterns matched case-insensitively. Definitions with no MCP-referencing patterns keep native tools only, exactly as before.
+
+```markdown
+---
+name: render-ops
+description: Inspect Render services, deployments, logs, and metrics
+tools: render_get_*,render_list_*
+---
+```
+
+- **`not_tools`-only widening:** a definition with only `not_tools: render_create_*` opts in and receives all *other* MCP tools, including anything not named in the exclusion. List tools explicitly or exclude carefully.
+- **Name collisions:** native tool names take precedence; a proxy colliding with a native tool is dropped.
+- **Concurrency:** calls through a shared MCP server client are serialized per client, one at a time per server. Calls to different servers run in parallel.
+- **Restart requirements:** definitions are loaded at startup, so new definition files and server-side tool changes require a process restart.
+
+Security notes:
+
+- Task agents share the configured server credentials with the root agent. MCP access is not a new authorization boundary.
+- Keep provider keys least-privileged; use read-only keys for inspection agents.
+- Never embed credentials in definition files.
+- CLI `--tools`/`--not-tools` constrain only the root agent, not task agents.
 
 ---
 
@@ -686,11 +714,11 @@ Most project-local paths live under `.wichy/` (and home paths under `~/.wichy/`)
 | `WICHY_OLLAMA_BASE_URL`             | `http://localhost:11434/v1`    | Ollama endpoint                                        |
 | `WICHY_LLAMA_CPP_BASE_URL`          | `http://localhost:8080`        | llama.cpp endpoint                                     |
 | `WICHY_OPENROUTER_BASE_URL`         | `https://openrouter.ai/api/v1` | OpenRouter endpoint                                    |
-| `WICHY_TASK_TOOL_MODEL_STR`         | —                              | Override task-tool model                               |
-| `WICHY_QUERY_RESULT_TOOL_MODEL_STR` | —                              | Override query-result model                            |
+| `WICHY_TASK_TOOL_MODEL_STR`         | --                              | Override task-tool model                               |
+| `WICHY_QUERY_RESULT_TOOL_MODEL_STR` | --                              | Override query-result model                            |
 | `WICHY_SKIP_HUMAN_VERIFICATION`     | `false`                        | Bypass verification prompts                            |
 | `WICHY_PARALLEL_EXEC`               | `true`                         | Parallel tool execution                                |
-| `WICHY_MAX_BACKEND_CONNECTIONS`     | —                              | Limit concurrent LLM calls                             |
+| `WICHY_MAX_BACKEND_CONNECTIONS`     | --                              | Limit concurrent LLM calls                             |
 
 ---
 

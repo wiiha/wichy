@@ -24,6 +24,7 @@ class MockClient:
         self._connect_raises = connect_raises
         self._list_tools_raises = list_tools_raises
         self.connected = False
+        self.disconnect_calls = 0
 
     def connect(self):
         if self._connect_raises:
@@ -31,6 +32,7 @@ class MockClient:
         self.connected = True
 
     def disconnect(self):
+        self.disconnect_calls += 1
         self.connected = False
 
     def list_tools(self):
@@ -274,3 +276,166 @@ class TestMCPManagerSingleton:
         _reset_manager()
         m2 = get_mcp_manager()
         assert m1 is not m2
+
+
+class TestMCPManagerRetention:
+    """Test retained discovered tools across discovery and lifecycle."""
+
+    @staticmethod
+    def _tool(name):
+        return {"name": name, "description": name, "inputSchema": {}}
+
+    def test_discovered_tools_returns_same_instances_in_a_copy(self):
+        """discovered_tools returns the same proxies in a fresh list."""
+        manager = MCPManager(config=MCPConfig())
+        manager._clients = {"srv": MockClient(tools=[self._tool("alpha")])}
+
+        result = manager.discover_all_tools(set())
+        retained = manager.discovered_tools()
+
+        assert len(retained) == len(result)
+        assert all(a is b for a, b in zip(retained, result))
+        assert retained is not manager._discovered_tools
+
+        retained.append(MockClient())
+        assert len(manager._discovered_tools) == len(result)
+
+    def test_discover_replaces_retained_list(self):
+        """A second discovery replaces, never extends, the retained list."""
+        manager = MCPManager(config=MCPConfig())
+
+        manager._clients = {"srv1": MockClient(tools=[self._tool("first")])}
+        manager.discover_all_tools(set())
+
+        manager._clients = {"srv2": MockClient(tools=[self._tool("second")])}
+        second = manager.discover_all_tools(set())
+
+        retained = manager.discovered_tools()
+        assert retained == second
+        assert [t.name for t in retained] == ["srv2_second"]
+
+    def test_disconnect_all_clears_retained_tools(self):
+        """disconnect_all empties the retained discovery list."""
+        manager = MCPManager(config=MCPConfig())
+        manager._clients = {"srv": MockClient(tools=[self._tool("alpha")])}
+        manager.discover_all_tools(set())
+        assert manager.discovered_tools()
+
+        manager.disconnect_all()
+        assert manager.discovered_tools() == []
+
+    def test_reset_manager_clears_retained_tools(self):
+        """_reset_manager clears the retained list via disconnect_all."""
+        manager = get_mcp_manager()
+        manager._clients = {"srv": MockClient(tools=[self._tool("alpha")])}
+        manager.discover_all_tools(set())
+        assert manager.discovered_tools()
+
+        _reset_manager()
+        assert manager.discovered_tools() == []
+
+    def test_connect_all_disconnects_existing_client(self, monkeypatch):
+        """Repeated discovery disconnects the replaced client first."""
+        config = MCPConfig(
+            mcpServers={
+                "srv": MCPServerConfigStdio(transport="stdio", command="python"),
+            }
+        )
+        manager = MCPManager(config=config)
+        first = MockClient()
+        manager._clients = {"srv": first}
+
+        monkeypatch.setattr(
+            "wichy.mcp_host.manager.MCPClient",
+            lambda name, server_config: MockClient(),
+        )
+
+        manager.connect_all()
+
+        assert first.disconnect_calls == 1
+        assert manager._clients["srv"] is not first
+
+    def test_partial_pass_replaces_retained_tools(self):
+        """A partial discovery replaces the retained list with successes only."""
+        manager = MCPManager(config=MCPConfig())
+        manager._clients = {"srv": MockClient(tools=[self._tool("old")])}
+        manager.discover_all_tools(set())
+
+        manager._clients = {
+            "bad": MockClient(list_tools_raises=RuntimeError("down")),
+            "good": MockClient(tools=[self._tool("fresh")]),
+        }
+        manager.discover_all_tools(set())
+
+        assert [t.name for t in manager.discovered_tools()] == ["good_fresh"]
+
+    def test_fresh_manager_accessor_has_no_side_effects(self, monkeypatch):
+        """A fresh manager reports no tools and loads no config on access."""
+        manager = MCPManager()
+
+        assert manager.discovered_tools() == []
+        assert manager._config is None
+
+        def fail_load():
+            raise AssertionError("load_mcp_config must not be called")
+
+        monkeypatch.setattr("wichy.mcp_host.manager.load_mcp_config", fail_load)
+
+        assert manager.discovered_tools() == []
+        assert manager._config is None
+
+    def test_init_initializes_empty_discovered_tools(self):
+        """__init__ starts with an empty retained tool list."""
+        manager = MCPManager()
+
+        assert manager._discovered_tools == []
+
+    def test_connect_all_twice_disconnects_first_and_retains_second(self, monkeypatch):
+        """Repeated connect_all disconnects the first client and retains the second."""
+        config = MCPConfig(
+            mcpServers={
+                "srv": MCPServerConfigStdio(transport="stdio", command="python"),
+            }
+        )
+        manager = MCPManager(config=config)
+        first = MockClient(tools=[self._tool("first")])
+        manager._clients = {"srv": first}
+        manager.discover_all_tools(set())
+
+        second = MockClient(tools=[self._tool("second")])
+        monkeypatch.setattr(
+            "wichy.mcp_host.manager.MCPClient",
+            lambda name, server_config: second,
+        )
+
+        manager.connect_all()
+        manager.connect_all()
+
+        assert first.disconnect_calls == 1
+        assert manager._clients["srv"] is second
+
+        manager.discover_all_tools(set())
+        assert [t.name for t in manager.discovered_tools()] == ["srv_second"]
+
+    def test_connect_all_failure_drops_stale_client(self, monkeypatch):
+        """A failed reconnect leaves no client and disconnects the stale one once."""
+        config = MCPConfig(
+            mcpServers={
+                "srv": MCPServerConfigStdio(transport="stdio", command="python"),
+            }
+        )
+        manager = MCPManager(config=config)
+        stale = MockClient()
+        manager._clients = {"srv": stale}
+
+        monkeypatch.setattr(
+            "wichy.mcp_host.manager.MCPClient",
+            lambda name, server_config: MockClient(
+                connect_raises=RuntimeError("connect failed")
+            ),
+        )
+
+        manager.connect_all()
+
+        assert "srv" not in manager._clients
+        assert stale.disconnect_calls == 1

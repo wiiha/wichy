@@ -1,4 +1,5 @@
 import json
+import threading
 from typing import Any
 
 from wichy.config import settings
@@ -22,6 +23,7 @@ class MCPClient:
         self._bridge = bridge or mcp_async_bridge
         self._client: Any = None  # fastmcp.Client
         self._tools: list[dict] | None = None
+        self._lock = threading.Lock()
 
     def connect(self) -> None:
         """Establish connection to MCP server."""
@@ -59,13 +61,14 @@ class MCPClient:
 
     def disconnect(self) -> None:
         """Close connection to MCP server."""
-        if self._client is not None:
-            try:
-                self._bridge.run_sync(self._client.__aexit__(None, None, None))
-            except Exception:
-                pass  # Best effort cleanup
-            finally:
-                self._client = None
+        with self._lock:
+            if self._client is not None:
+                try:
+                    self._bridge.run_sync(self._client.__aexit__(None, None, None))
+                except Exception:
+                    pass  # Best effort cleanup
+                finally:
+                    self._client = None
 
     def list_tools(self) -> list[dict]:
         """Discover available tools from this server.
@@ -100,20 +103,20 @@ class MCPClient:
         Always returns a string — errors are returned as error strings,
         never raised. This matches native wichy tool behavior.
         """
-        if self._client is None:
-            return (
-                f"[MCP Error] {self.name}/{tool_name}: Not connected to '{self.name}'"
-            )
+        with self._lock:
+            # lock wait is not counted against the tool timeout
+            if self._client is None:
+                return f"[MCP Error] {self.name}/{tool_name}: Not connected to '{self.name}'"
 
-        try:
-            result = self._bridge.run_sync(
-                self._client.call_tool(tool_name, arguments),
-                timeout=float(settings.mcp_tool_timeout),
-            )
-            return self._format_result(result)
-        except Exception as e:
-            # Return error string (matches native tool behavior — never raises)
-            return f"[MCP Error] {self.name}/{tool_name}: {e}"
+            try:
+                result = self._bridge.run_sync(
+                    self._client.call_tool(tool_name, arguments),
+                    timeout=float(settings.mcp_tool_timeout),
+                )
+                return self._format_result(result)
+            except Exception as e:
+                # Return error string (matches native tool behavior -- never raises)
+                return f"[MCP Error] {self.name}/{tool_name}: {e}"
 
     def _format_result(self, result: Any) -> str:
         """Format MCP tool result to string for wichy context."""

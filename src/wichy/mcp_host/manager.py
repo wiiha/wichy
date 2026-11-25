@@ -12,6 +12,7 @@ class MCPManager:
     def __init__(self, config: Optional[MCPConfig] = None):
         self._config = config  # None means "load on demand"
         self._clients: dict[str, MCPClient] = {}
+        self._discovered_tools: list[MCPToolProxy] = []
 
     def has_servers_configured(self) -> bool:
         """Check if any MCP servers are configured (doesn't check enabled)."""
@@ -27,6 +28,13 @@ class MCPManager:
         for name, server_config in self._config.mcpServers.items():
             if server_config.disabled:
                 continue
+
+            existing = self._clients.pop(name, None)
+            if existing is not None:
+                try:
+                    existing.disconnect()
+                except Exception:
+                    pass
 
             try:
                 client = MCPClient(name, server_config)
@@ -45,6 +53,7 @@ class MCPManager:
                 client.disconnect()
             except Exception:
                 pass  # Best effort
+        self._discovered_tools = []
         self._clients.clear()
 
     def discover_all_tools(self, existing_tool_names: set[str]) -> list[MCPToolProxy]:
@@ -84,7 +93,15 @@ class MCPManager:
                     f"[red]Failed to discover tools from '{server_name}': {e}[/red]"
                 )
 
+        self._discovered_tools = tools
         return tools
+
+    def discovered_tools(self) -> list[MCPToolProxy]:
+        """Return a copy of the retained tool proxies."""
+        return list(self._discovered_tools)
+
+    def clear_discovered_tools(self) -> None:
+        self._discovered_tools = []
 
     def connect_and_discover(self, existing_tool_names: set[str]) -> list[MCPToolProxy]:
         """Convenience: connect all servers and discover tools."""

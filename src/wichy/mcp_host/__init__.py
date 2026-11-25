@@ -46,6 +46,7 @@ def discover_mcp_tools(existing_tool_names: set[str]) -> list:
     manager = get_mcp_manager()
 
     if not manager.has_servers_configured():
+        manager.clear_discovered_tools()
         return []
 
     try:
@@ -54,6 +55,7 @@ def discover_mcp_tools(existing_tool_names: set[str]) -> list:
         from wichy.console import user_console
 
         user_console.print(f"[red]MCP discovery failed: {e}[/red]")
+        manager.clear_discovered_tools()
         return []
 
 

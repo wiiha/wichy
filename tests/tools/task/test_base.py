@@ -202,3 +202,50 @@ def test_single_turn_tool_call_falls_back_to_summary() -> None:
     assert calls[1] is None
     contents = [msg["content"] for msg in agent.context() if msg["role"] == "user"]
     assert any("No more tool calls are allowed" in c for c in contents)
+
+
+def _make_agent_with_tools(tools: Any) -> TaskAgent:
+    definition = TaskAgentDefinitionBase(
+        name="test-agent",
+        description="A test agent",
+        system_prompt="You are a test agent.",
+    )
+    return TaskAgent(
+        agent_definition=definition,
+        prompt="Do something.",
+        model="test/model",
+        all_tools_not_instantiated=tools,
+    )
+
+
+def test_tool_class_entries_are_instantiated() -> None:
+    """A bare class entry is constructed as before."""
+    agent = _make_agent_with_tools([EchoTool])
+    assert len(agent.tools) == 1
+    assert isinstance(agent.tools[0], EchoTool)
+
+
+def test_tool_instance_entries_keep_identity() -> None:
+    """A ready instance is used as-is, not reconstructed."""
+    instance = EchoTool()
+    agent = _make_agent_with_tools([instance])
+    assert agent.tools[0] is instance
+
+
+def test_tool_factory_entries_are_called() -> None:
+    """A zero-argument factory is invoked to build the tool."""
+    agent = _make_agent_with_tools([lambda: EchoTool()])
+    assert len(agent.tools) == 1
+    assert isinstance(agent.tools[0], EchoTool)
+
+
+def test_mock_class_entry_flows_through_without_type_check() -> None:
+    """A Mock class is callable and its result is accepted untyped."""
+    from unittest.mock import Mock
+
+    mock_tool = Mock()
+    mock_tool.name = "test_tool"
+    agent = _make_agent_with_tools([mock_tool.__class__])
+
+    assert len(agent.tools) == 1
+    assert isinstance(agent.tools[0], Mock)

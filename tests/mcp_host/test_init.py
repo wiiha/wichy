@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 from wichy.mcp_host import discover_mcp_tools, shutdown_mcp
 from wichy.mcp_host.config import MCPConfig
-from wichy.mcp_host.manager import _reset_manager, MCPManager
+from wichy.mcp_host.manager import _reset_manager, get_mcp_manager, MCPManager
 
 
 class TestDiscoverMcpTools:
@@ -142,6 +142,37 @@ class TestDiscoverMcpTools:
         tool_names = [t.name for t in tools]
         assert "test_read_file" not in tool_names
         assert "test_unique_mcp_tool" in tool_names
+
+    def test_early_return_clears_retained_tools(self):
+        """discover_mcp_tools clears prior retention when no servers are configured."""
+        _reset_manager()
+        manager = get_mcp_manager()
+        manager._config = MCPConfig()
+        manager._discovered_tools = [object()]
+
+        result = discover_mcp_tools(set())
+
+        assert result == []
+        assert manager.discovered_tools() == []
+
+    def test_exception_path_clears_retained_tools(self, monkeypatch):
+        """discover_mcp_tools clears retention when discovery raises."""
+        _reset_manager()
+        manager = get_mcp_manager()
+        manager._config = MCPConfig(
+            mcpServers={"test": {"transport": "stdio", "command": "python"}}
+        )
+        manager._discovered_tools = [object()]
+
+        def raise_discovery(existing_tool_names):
+            raise RuntimeError("discovery exploded")
+
+        monkeypatch.setattr(manager, "connect_and_discover", raise_discovery)
+
+        result = discover_mcp_tools(set())
+
+        assert result == []
+        assert manager.discovered_tools() == []
 
 
 class TestShutdownMcp:

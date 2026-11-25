@@ -1,7 +1,13 @@
 """Tests for the ToolManager class."""
 
+from pydantic import BaseModel
+
 from wichy.tool_manager import ToolManager
 from wichy.tools.base import BaseTool
+
+
+class MockToolParams(BaseModel):
+    pass
 
 
 class MockTool(BaseTool):
@@ -9,7 +15,7 @@ class MockTool(BaseTool):
 
     name = "mock_tool"
     description = "A mock tool for testing"
-    parameters_model = None
+    parameters_model = MockToolParams
 
     def execute(self):
         return "mock result"

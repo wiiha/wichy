@@ -141,3 +141,14 @@ def test_include_env_info_bool_parsing(isolated_dirs):
     assert result["t2"].include_env_info is True
     assert result["t3"].include_env_info is False
     assert result["t4"].include_env_info is False
+
+
+def test_glob_tool_patterns_parse_as_two_entries(isolated_dirs):
+    """Glob tool patterns survive frontmatter parsing as separate patterns."""
+    _home_dir, local_dir = isolated_dirs
+    local_dir.mkdir(parents=True)
+    (local_dir / "agent.md").write_text(
+        "---\nname: agent\ndescription: d\ntools: render_get_*,render_list_*\n---\nbody\n"
+    )
+    result = _load_sub_agents_from_single_dir(local_dir)
+    assert result["agent"].tools == ["render_get_*", "render_list_*"]
