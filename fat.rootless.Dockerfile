@@ -101,7 +101,7 @@ RUN set -eu; \
     && mv /tmp/ripgrep-"${RG_VERSION}"-${RUST_ARCH}-unknown-linux-musl/rg /usr/local/bin/rg \
     && rm -rf /tmp/ripgrep.tar.gz /tmp/ripgrep-*-${RUST_ARCH}-unknown-linux-musl \
     # Install Go (pinned version)
-    && GO_VERSION="1.25.0" \
+    && GO_VERSION="1.26.11" \
     && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -o /tmp/go.tar.gz \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz \
