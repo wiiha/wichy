@@ -8,6 +8,7 @@ Block ``data`` is validated in ``execute()``, so it is declared ``dict[str, Any]
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import uuid
@@ -41,8 +42,11 @@ from wichy.tools.notes.blocks import (
 from wichy.tools.notes.models import (
     BLOCK_DATA_MODELS,
     BlockDataError,
+    BlockSnapshot,
     Proposal,
+    ProposalReview,
     is_valid_slug,
+    validate_block_data,
 )
 from wichy.tools.notes.revisions import CorruptRevisionLogError, read_revisions
 
@@ -96,6 +100,43 @@ def _new_block_id() -> str:
     return _make()
 
 
+def _snapshot_of(block: Any, position: int) -> BlockSnapshot:
+    """Copy one block into a review snapshot at its 0-based position."""
+    data = copy.deepcopy(dict(block.data))
+    return BlockSnapshot(
+        block_id=block.id,
+        type=block.type,
+        data=data,
+        plain_text=plain_text_of(block.type, data),
+        position=position,
+    )
+
+
+def _prospective_snapshot(
+    block_id: str, block_type: str, data: Mapping[str, Any], position: int
+) -> BlockSnapshot:
+    """A snapshot of content that is not in the document yet."""
+    copied = copy.deepcopy(dict(data))
+    return BlockSnapshot(
+        block_id=block_id,
+        type=block_type,
+        data=copied,
+        plain_text=plain_text_of(block_type, copied),
+        position=position,
+    )
+
+
+def _neighbor_snapshots(
+    blocks: list[Any], index: int
+) -> tuple[BlockSnapshot | None, BlockSnapshot | None]:
+    """The snapshots immediately before and after ``index`` in ``blocks``."""
+    previous = _snapshot_of(blocks[index - 1], index - 1) if index > 0 else None
+    following = (
+        _snapshot_of(blocks[index + 1], index + 1) if index + 1 < len(blocks) else None
+    )
+    return previous, following
+
+
 #: Human words for a proposal kind, so the agent can relay it plainly.
 _KIND_WORDS = {
     "insert": "adding a block",
@@ -106,12 +147,16 @@ _KIND_WORDS = {
 }
 
 
-def _propose_or_none(slug: str, proposal: Proposal) -> str | None:
+def _propose_or_none(
+    slug: str, proposal: Proposal, *, expected_version: int | None = None
+) -> str | None:
     """Record ``proposal`` when the note is in proposal mode; otherwise None.
 
     None means "write directly": every caller then runs its ordinary locked write.
     The read is the cheapest gate, and it happens before any document mutation.
     """
+    from wichy.tools.notes.proposals import ProposalStoreError
+
     try:
         with document_lock(slug):
             fmt = resolve_format(slug)
@@ -123,38 +168,232 @@ def _propose_or_none(slug: str, proposal: Proposal) -> str | None:
             if not document.meta.proposals_enabled:
                 return None
 
+            if (
+                expected_version is not None
+                and expected_version != document.meta.version
+            ):
+                raise StaleVersionError(expected_version, document.meta.version)
+
             from wichy.tools.notes.proposals import (
                 create_or_supersede,
                 fingerprint_block,
             )
 
             proposal.base_version = document.meta.version
-            if proposal.kind != "insert" and proposal.block_id is not None:
-                target = document.get_block(proposal.block_id)
+
+            if proposal.kind == "insert":
+                block_type = str(proposal.payload.get("type", ""))
+                text = str(proposal.payload.get("text", ""))
+
+                anchor_id = proposal.anchor_id
+                if anchor_id is not None and not document.has_block(anchor_id):
+                    return (
+                        f"Cannot insert after '{anchor_id}': no such block. "
+                        "Read the document to see the current block ids."
+                    )
+
+                try:
+                    insert_data = validate_block_data(
+                        block_type, text_to_data(block_type, text)
+                    ).model_dump(mode="json")
+                except BlockDataError as e:
+                    return str(e)
+
+                hint = proposal.block_id_hint or _new_block_id()
+                while document.has_block(hint):
+                    hint = _new_block_id()
+                proposal.block_id_hint = hint
+
+                blocks = document.blocks
+                if anchor_id is None:
+                    position = len(blocks)
+                    anchor_snapshot = None
+                    previous = (
+                        _snapshot_of(blocks[-1], len(blocks) - 1) if blocks else None
+                    )
+                    following = None
+                else:
+                    anchor_index = document.block_index(anchor_id)
+                    anchor_snapshot = _snapshot_of(blocks[anchor_index], anchor_index)
+                    position = anchor_index + 1
+                    previous = anchor_snapshot
+                    following = (
+                        _snapshot_of(blocks[anchor_index + 1], anchor_index + 1)
+                        if anchor_index + 1 < len(blocks)
+                        else None
+                    )
+                    proposal.anchor_fingerprint = fingerprint_block(
+                        blocks[anchor_index]
+                    )
+
+                proposal.review = ProposalReview(
+                    before=None,
+                    after=_prospective_snapshot(
+                        hint, block_type, insert_data, position
+                    ),
+                    target=None,
+                    anchor=anchor_snapshot,
+                    previous=previous,
+                    next=following,
+                )
+            elif proposal.kind in ("write", "change_type", "delete", "move"):
+                target = document.get_block(proposal.block_id or "")
                 if target is None:
                     # Refused here too: a proposal that could only fail would mislead.
                     return f"No block '{proposal.block_id}' in this document."
-                if "answer" in proposal.payload and target.type != "question":
-                    return (
-                        f"Block {proposal.block_id} is a {target.type}, not a "
-                        "question. Only a question block has an answered flag."
-                    )
+
+                target_index = document.block_index(target.id)
+                target_snapshot = _snapshot_of(target, target_index)
+                previous, following = _neighbor_snapshots(document.blocks, target_index)
+                proposal.target_type = target.type
                 proposal.fingerprint = fingerprint_block(target)
+                proposal.review = ProposalReview(
+                    target=target_snapshot,
+                    previous=previous,
+                    next=following,
+                )
+
+                if proposal.kind == "write":
+                    text = str(proposal.payload.get("text", ""))
+                    if proposal.payload.get("answer") is True:
+                        if target.type != "question":
+                            return (
+                                f"Block {target.id} is a {target.type}, not a "
+                                "question. Only a question block has an answered flag."
+                            )
+                        if target.data.get("answered"):
+                            return f"Block {target.id} is already marked answered."
+                        proposal.scope = "answer"
+                        proposal.kind = "write"
+                        proposal.payload = {"answer": True}
+                        answer_data = dict(target.data)
+                        answer_data["answered"] = True
+                        try:
+                            new_data = validate_block_data(
+                                "question", answer_data
+                            ).model_dump(mode="json")
+                        except BlockDataError as e:
+                            return str(e)
+                        new_type = "question"
+                    else:
+                        try:
+                            new_data = validate_block_data(
+                                target.type, text_to_data(target.type, text)
+                            ).model_dump(mode="json")
+                        except BlockDataError as e:
+                            return str(e)
+                        try:
+                            existing_data = target.validated_data().model_dump(
+                                mode="json"
+                            )
+                        except BlockDataError as e:
+                            return str(e)
+                        if new_data == existing_data:
+                            return (
+                                f"Block {target.id} already has that content "
+                                "(nothing changed)."
+                            )
+                        new_type = target.type
+                    proposal.review.before = target_snapshot
+                    proposal.review.after = _prospective_snapshot(
+                        target.id, new_type, new_data, target_index
+                    )
+                elif proposal.kind == "change_type":
+                    new_type = str(proposal.payload.get("type", ""))
+                    old_type = target.type
+                    if old_type == new_type:
+                        return (
+                            f"Block {target.id} is already a {new_type} "
+                            "(nothing changed)."
+                        )
+                    try:
+                        new_data = validate_block_data(
+                            new_type, convert_data(old_type, target.data, new_type)
+                        ).model_dump(mode="json")
+                    except BlockDataError as e:
+                        return str(e)
+                    proposal.review.before = target_snapshot
+                    proposal.review.after = _prospective_snapshot(
+                        target.id, new_type, new_data, target_index
+                    )
+                elif proposal.kind == "delete":
+                    proposal.review.before = target_snapshot
+                    proposal.review.after = None
+                else:
+                    anchor_id = proposal.payload.get("after_block_id")
+                    if anchor_id is not None and not document.has_block(anchor_id):
+                        return f"Cannot move after '{anchor_id}': no such block."
+                    if anchor_id == target.id:
+                        return "A block cannot be moved after itself."
+
+                    post_removal = [
+                        block for block in document.blocks if block.id != target.id
+                    ]
+                    if anchor_id is None:
+                        destination = len(post_removal)
+                        proposal.anchor_id = None
+                        proposal.anchor_fingerprint = None
+                        proposal.review.anchor = None
+                    else:
+                        proposal.anchor_id = anchor_id
+                        anchor_index = document.block_index(anchor_id)
+                        anchor_block = document.blocks[anchor_index]
+                        proposal.anchor_fingerprint = fingerprint_block(anchor_block)
+                        proposal.review.anchor = _snapshot_of(
+                            anchor_block, anchor_index
+                        )
+                        destination = (
+                            next(
+                                index
+                                for index, block in enumerate(post_removal)
+                                if block.id == anchor_id
+                            )
+                            + 1
+                        )
+
+                    proposal.review.before = target_snapshot
+                    proposal.review.after = _prospective_snapshot(
+                        target.id, target.type, target.data, destination
+                    )
+                    proposal.review.previous = (
+                        _snapshot_of(post_removal[destination - 1], destination - 1)
+                        if destination > 0
+                        else None
+                    )
+                    proposal.review.next = (
+                        _snapshot_of(post_removal[destination], destination)
+                        if destination < len(post_removal)
+                        else None
+                    )
 
             create_or_supersede(slug, proposal)
             return (
                 f"I proposed an edit to the pinned note ({_KIND_WORDS.get(proposal.kind, proposal.kind)}). "
-                "It is waiting for the user's review and nothing has changed yet. "
+                f"Proposal {proposal.id} is pending review; nothing has changed yet. "
                 "The user decides whether to accept it."
             )
     except DocumentNotFoundError:
         return f"The pinned note '{slug}' no longer exists."
     except MarkdownDocumentError:
         return MARKDOWN_WRITE_REFUSED
+    except StaleVersionError as e:
+        return _stale_message(e)
+    except ProposalStoreError as e:
+        return (
+            "The note's proposal store could not be read or written "
+            f"({e}). The requested change was not made; nothing was "
+            "applied to the document."
+        )
     except (InvalidDocumentError, InvalidSlugError, UnicodeDecodeError) as e:
         return _read_error(slug, e)
     except OSError as e:
-        return _write_error(slug, e)
+        # This helper only runs before any direct write: an I/O failure here is
+        # the proposal store, never a half-applied document edit.
+        return (
+            "The note's proposal store could not be read or written "
+            f"({e}). The requested change was not made; nothing was "
+            "applied to the document."
+        )
 
 
 def _scratchpad_slug() -> str:
@@ -707,6 +946,44 @@ def _read_error(slug: str, error: Exception) -> str:
     return f"Could not read the note '{slug}': {error}"
 
 
+from wichy.tools.notes.execution import (  # noqa: E402
+    register as _register_notes_execution,
+)
+
+_register_notes_execution()
+
+
+def _proposal_outcome_section(slug: str, document: Any) -> str:
+    """A concise proposal-mode/outcome section for a successful read."""
+    from wichy.tools.notes.proposals import ProposalStoreError, read_outcomes
+
+    enabled = bool(getattr(document.meta, "proposals_enabled", True))
+    lines = [f"Proposal mode: {'enabled' if enabled else 'disabled'}"]
+    try:
+        outcomes = read_outcomes(slug)
+    except ProposalStoreError as e:
+        lines.append(f"Proposal outcomes could not be read: {e}")
+        return "\n".join(lines)
+    if outcomes:
+        lines.append("Proposal outcomes:")
+        for outcome in outcomes:
+            line = (
+                f"- {outcome['id']}: {outcome['state']} "
+                f"(sequence {outcome['sequence']})"
+            )
+            if outcome.get("replacement_id"):
+                line += f" replacement={outcome['replacement_id']}"
+            if outcome.get("applied_id"):
+                line += f" applied={outcome['applied_id']}"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _append_proposal_outcomes(slug: str, document: Any, output: str) -> str:
+    """Append the outcome section only to a successfully rendered read."""
+    return f"{output}\n\n{_proposal_outcome_section(slug, document)}"
+
+
 def _stale_message(error: StaleVersionError) -> str:
     """The message for a write refused because the document moved on.
 
@@ -793,7 +1070,10 @@ class ReadBlocksTool(BaseTool):
             block = document.get_block(block_id)
             if block is None:
                 return f"No block '{block_id}' in this document."
-            return render_document(document, [block], include_metadata=include_metadata)
+            output = render_document(
+                document, [block], include_metadata=include_metadata
+            )
+            return _append_proposal_outcomes(slug, document, output)
 
         try:
             selected = read_blocks(
@@ -804,7 +1084,8 @@ class ReadBlocksTool(BaseTool):
 
         if not selected:
             return f"No blocks matched in '{slug}' ({len(document.blocks)} total)."
-        return render_document(document, selected, include_metadata=include_metadata)
+        output = render_document(document, selected, include_metadata=include_metadata)
+        return _append_proposal_outcomes(slug, document, output)
 
 
 class WriteBlockParams(ParametersModel):
@@ -866,6 +1147,7 @@ class WriteBlockTool(BaseTool):
                 payload={"text": new_content},
                 base_version=expected or 0,
             ),
+            expected_version=expected,
         )
         if proposed is not None:
             return proposed
@@ -965,6 +1247,7 @@ class ChangeBlockTypeTool(BaseTool):
                 payload={"type": new_type},
                 base_version=expected or 0,
             ),
+            expected_version=expected,
         )
         if proposed is not None:
             return proposed
@@ -1084,6 +1367,7 @@ class InsertBlockTool(BaseTool):
                 block_id_hint=_new_block_id(),
                 base_version=expected or 0,
             ),
+            expected_version=expected,
         )
         if proposed is not None:
             return proposed
@@ -1175,6 +1459,7 @@ class DeleteBlockTool(BaseTool):
                 block_id=block_id,
                 base_version=expected or 0,
             ),
+            expected_version=expected,
         )
         if proposed is not None:
             return proposed
@@ -1251,6 +1536,7 @@ class MoveBlockTool(BaseTool):
                 payload={"after_block_id": after},
                 base_version=expected or 0,
             ),
+            expected_version=expected,
         )
         if proposed is not None:
             return proposed
@@ -1326,7 +1612,10 @@ class GetBlockTool(BaseTool):
         block = document.get_block(block_id)
         if block is None:
             return f"No block '{block_id}' in this document."
-        return render_document(document, [block], include_metadata=True, raw_data=True)
+        output = render_document(
+            document, [block], include_metadata=True, raw_data=True
+        )
+        return _append_proposal_outcomes(slug, document, output)
 
 
 class FindBlocksParams(ParametersModel):
@@ -1384,7 +1673,10 @@ class FindBlockIdsTool(BaseTool):
                 f"({len(document.blocks)} blocks searched)."
             )
         # Every match is returned in full, not as an id list.
-        return render_document(document, matched, include_metadata=True, raw_data=True)
+        output = render_document(
+            document, matched, include_metadata=True, raw_data=True
+        )
+        return _append_proposal_outcomes(slug, document, output)
 
 
 class ReadRevisionsParams(ParametersModel):
@@ -1546,6 +1838,7 @@ class AnswerQuestionTool(BaseTool):
                 payload={"answer": True},
                 base_version=expected or 0,
             ),
+            expected_version=expected,
         )
         if proposed is not None:
             return proposed

@@ -352,6 +352,15 @@ class AgentCore(ABC):
             },
         )
 
+        # Hidden execution state (actual context + agent id), supplied through
+        # a generic provider registry so core imports no optional feature. This
+        # is added after the preview/start event, so event previews stay clean.
+        from wichy.tools.base import build_execution_kwargs
+
+        args.update(
+            build_execution_kwargs(getattr(self, "context", None), self.agent_id)
+        )
+
         # Check if query_result is available to this agent
         can_query_results = any(t.name == "query_result" for t in tools)
         args["_can_query_results"] = can_query_results

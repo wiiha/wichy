@@ -1709,6 +1709,7 @@
         // Bumped FIRST, before any await, so a fetch already in flight for the
         // previous document can tell it has been superseded.
         const epoch = ++openEpoch;
+        startPolling();
         const document_ = await fetchJson(`${PREFIX}/api/notes/${nextSlug}`);
         if (epoch !== openEpoch) {
             // A newer open replaced this one while its fetch was in flight.
@@ -2014,6 +2015,29 @@
         pollTimer = setInterval(poll, POLL_INTERVAL_MS);
     }
 
+    function reportEditorDirty(event) {
+        const detail = event.detail || {};
+        const requestId = detail.requestId;
+        const targetSlug = detail.slug;
+        if (typeof requestId !== "string" || !requestId) {
+            return;
+        }
+        if (typeof targetSlug !== "string" || !targetSlug) {
+            return;
+        }
+        const hasEditor = Boolean(editor) && slug === targetSlug;
+        document.dispatchEvent(
+            new CustomEvent("wichy:editor-dirty-response", {
+                detail: {
+                    requestId: requestId,
+                    slug: targetSlug,
+                    dirty: hasEditor && dirty.size > 0,
+                    hasEditor: hasEditor,
+                },
+            })
+        );
+    }
+
     function init() {
         initToolbar();
         initHistory();
@@ -2023,6 +2047,9 @@
         // so this script does not have to parse the DOM for it.
         document.addEventListener("wichy:note-opened", (event) => {
             if (event.detail && event.detail.slug) {
+                if (event.detail.slug === slug && !event.detail.formatChanged) {
+                    return;
+                }
                 open(event.detail.slug);
             }
         });
@@ -2036,8 +2063,78 @@
             if (!slug) {
                 return;
             }
+            // A version published for another note must not move this one.
+            if (event.detail.slug && event.detail.slug !== slug) {
+                return;
+            }
             version = event.detail.version;
         });
+        // An accepted proposal moved the document on the server. If that note
+        // is the one on screen, run the existing pending/apply/ack cycle now
+        // instead of waiting for the next interval tick, and always report back
+        // for the accept's correlation id so its controls are restored even if
+        // the poll fails or the note was left meanwhile.
+        document.addEventListener("wichy:proposals-accepted", async (event) => {
+            const detail = event.detail || {};
+            if (!detail.slug) {
+                return;
+            }
+            const requestId = detail.requestId;
+            function reportSynced() {
+                if (typeof requestId !== "string" || !requestId) {
+                    return;
+                }
+                document.dispatchEvent(
+                    new CustomEvent("wichy:proposal-editor-synced", {
+                        detail: { slug: detail.slug, requestId: requestId },
+                    })
+                );
+            }
+            if (!slug || detail.slug !== slug) {
+                reportSynced();
+                return;
+            }
+            try {
+                await poll();
+            } finally {
+                reportSynced();
+            }
+        });
+        // READ-ONLY closure hook. notes.js emits `wichy:note-closed` with the
+        // PRIOR slug before it swaps documents or clears a deleted one. This
+        // handler only clears transient, note-scoped UI that must not survive a
+        // switch: a conflict banner naming a note the user has left, and the
+        // compare popover opened from it. It deliberately does NOT touch slug,
+        // version, snapshots, dirty state, or the queue -- the subsequent
+        // `wichy:note-opened` owns those, and dirty/apply/ack belong to the
+        // editor lifecycle this listener must not rewrite.
+        document.addEventListener("wichy:note-closed", (event) => {
+            if (!event.detail || !event.detail.slug) {
+                return;
+            }
+            // Only react to the document actually on screen. A close for some
+            // other slug (e.g. a stale transition) leaves this editor alone.
+            if (slug && event.detail.slug !== slug) {
+                return;
+            }
+            pendingConflicts = [];
+            hideConflict();
+            hideCompare();
+            if (pollTimer) {
+                clearInterval(pollTimer);
+                pollTimer = null;
+            }
+            openEpoch += 1;
+            slug = null;
+            version = null;
+        });
+        // READ-ONLY request/response hook. A caller names the note it is asking
+        // about and gets back only whether THAT note's editor has unsaved
+        // changes. The slug must match the open document, so a stale request
+        // about another note reports no target rather than borrowing this
+        // editor's dirty state. The reply carries a boolean and nothing else:
+        // no block content is read, written, or returned.
+        document.addEventListener("wichy:editor-dirty-request", reportEditorDirty);
     }
 
     if (document.readyState === "loading") {

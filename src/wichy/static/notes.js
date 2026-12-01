@@ -36,6 +36,7 @@
      * the first produced.
      */
     let saveChain = Promise.resolve();
+    let selectionEpoch = 0;
     // DOM elements
     const btnNewNote = document.getElementById('btn-new-note');
     const noteSearch = document.getElementById('note-search');
@@ -73,24 +74,8 @@
             renderNotesList(noteSearch.value.trim());
         });
 
-        // Clicking anywhere in the sidebar while editor has unsaved changes → save first
-        notesList.addEventListener('focusin', (e) => {
-            if (e.target.closest('.note-item')) {
-                if (isDirty && currentSlug !== null) {
-                    saveNote();
-                }
-            }
-        });
-
-        // Clicking note items directly (fallback for focusin not firing)
-        notesList.addEventListener('click', (e) => {
-            const item = e.target.closest('.note-item');
-            if (item) {
-                if (isDirty && currentSlug !== null) {
-                    saveNote().then(() => selectNote(item.dataset.slug));
-                }
-            }
-        });
+        // Note rows own selection and flush their current note before switching.
+        // A delegated second handler would save after currentSlug already changed.
 
         // Title: click to edit, blur to save
         noteTitle.addEventListener('input', () => {
@@ -398,13 +383,42 @@
         setDirtyState(false);
         isMarkdownNote = false;
         showConvertHint(false);
-        announceNoteOpened(slug);
+        announceNoteOpened(slug, true);
     }
 
-    /** Tell the block editor which document is open. */
-    function announceNoteOpened(slug) {
+    /**
+     * Tell the block editor which document is open.
+     *
+     * `detail.title` is additive: it is attached only when the sidebar already
+     * knows a title for this slug, so a note opened before the list has loaded
+     * (or a slug the list has not seen) simply omits it. Nothing here fetches
+     * on the event path -- the metadata is whatever `allNotes` currently holds.
+     */
+    function announceNoteOpened(slug, formatChanged = false) {
+        const detail = { slug: slug, formatChanged: formatChanged };
+        const known = allNotes.find((note) => note && note.slug === slug);
+        if (known && typeof known.title === 'string') {
+            detail.title = known.title;
+        }
         document.dispatchEvent(
-            new CustomEvent('wichy:note-opened', { detail: { slug: slug } })
+            new CustomEvent('wichy:note-opened', { detail: detail })
+        );
+    }
+
+    /**
+     * Tell the block editor, proposals sheet and any other note-scoped module
+     * that the document it was showing is no longer current.
+     *
+     * Fired BEFORE `currentSlug` moves away from `slug`, so a listener can
+     * still read the note it is about to lose. Emitted at most once per
+     * transition: callers compare the old slug to the new one first.
+     */
+    function announceNoteClosed(slug) {
+        if (!slug) {
+            return;
+        }
+        document.dispatchEvent(
+            new CustomEvent('wichy:note-closed', { detail: { slug: slug } })
         );
     }
 
@@ -445,9 +459,21 @@
     }
 
     async function selectNote(slug) {
-        // Cancel any pending debounce
+        if (slug === currentSlug) {
+            toggleDrawer(false);
+            return;
+        }
+        if (isDirty && currentSlug !== null) {
+            await saveNote();
+        }
+        const epoch = ++selectionEpoch;
         clearTimeout(saveTimer);
         saveTimer = null;
+
+        const previousSlug = currentSlug;
+        if (previousSlug !== null) {
+            announceNoteClosed(previousSlug);
+        }
 
         currentSlug = slug;
         toggleDrawer(false);
@@ -460,10 +486,22 @@
         try {
             const resp = await fetch(`/tools/notes/api/notes/${slug}`, { credentials: 'same-origin' });
             if (!resp.ok) {
-                showNoteError(`Could not load this note (HTTP ${resp.status}).`);
+                if (epoch === selectionEpoch && currentSlug === slug) {
+                    showNoteError(`Could not load this note (HTTP ${resp.status}).`);
+                }
                 return;
             }
             const note = await resp.json();
+
+            // A second selectNote started (and won) while this fetch was in
+            // flight. `currentSlug` already names the newer document, so this
+            // result is stale: abandon it rather than overwriting the editor,
+            // title and list active state with a document the user has moved
+            // away from. The close for the superseded slug was already emitted
+            // synchronously on the winning call's entry.
+            if (epoch !== selectionEpoch || currentSlug !== slug) {
+                return;
+            }
 
             // The wire form is {meta, blocks, format}: the title lives under
             // `meta`, and there is no top-level `content`. A legacy `.md` note
@@ -548,7 +586,9 @@
 
         } catch (e) {
             console.error('Failed to load note:', e);
-            showNoteError('Could not load this note.');
+            if (epoch === selectionEpoch && currentSlug === slug) {
+                showNoteError('Could not load this note.');
+            }
         }
     }
 
@@ -567,17 +607,7 @@
             return;
         }
 
-        const title = noteTitle.textContent.trim() || 'Untitled';
-        // A title save must not write blocks: the block editor owns them, and
-        // PUTting a markdown string here would replace the whole block list
-        // with one synthetic paragraph. Omitted `blocks` means "unchanged" on
-        // the server, so a title-only save leaves every block exactly as it is.
-        const wanted = titleChanged();
-        const payload = { version: knownVersion };
-        if (wanted) {
-            payload.meta = { title };
-        }
-
+        const saveSlug = currentSlug;
         // Serialise overlapping saves: the debounce and the blur can both fire
         // for one edit, and two PUTs carrying the same version 409 each other.
         const run = saveChain.then(doTitleSave);
@@ -595,11 +625,16 @@
                 setDirtyState(false);
                 return;
             }
+            const title = noteTitle.textContent.trim() || 'Untitled';
+            const payload = { version: knownVersion };
+            if (titleChanged()) {
+                payload.meta = { title };
+            }
             // Mark as saving
             editorHeader.dataset.saving = 'true';
 
             try {
-                const resp = await fetch(`/tools/notes/api/notes/${currentSlug}`, {
+                const resp = await fetch(`/tools/notes/api/notes/${saveSlug}`, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     credentials: 'same-origin',
@@ -620,6 +655,10 @@
                 }
 
                 const data = await resp.json();
+                if (currentSlug !== saveSlug && data.slug !== currentSlug) {
+                    editorHeader.dataset.saving = 'false';
+                    return;
+                }
                 // Adopt the version this write produced, so the next save does
                 // not send a stale one and 409 against its own predecessor.
                 knownVersion = data.version;
@@ -641,9 +680,16 @@
                 // later save failed, while the user saw a note that simply stopped
                 // persisting.
                 if (data.slug && data.slug !== currentSlug) {
+                    // The old slug no longer names this document: close it before
+                    // adopting the new one so proposals and the block editor drop
+                    // the state they parked under the old key.
+                    announceNoteClosed(currentSlug);
                     currentSlug = data.slug;
                     announceNoteOpened(data.slug);
+                } else {
+                    announceNoteOpened(currentSlug);
                 }
+                renderNotesList(noteSearch.value.trim());
             } catch (e) {
                 console.error('Failed to save note:', e);
                 showNoteError('Could not save this note.');
@@ -699,6 +745,13 @@
                 return;
             }
 
+            // Close the note-scoped modules on the slug they still hold, then
+            // clear it. The event is emitted before `currentSlug = null` so a
+            // listener can still correlate cleanup with the deleted document.
+            const removedSlug = currentSlug;
+            selectionEpoch += 1;
+            announceNoteClosed(removedSlug);
+
             // Clean up editor
             if (mde) {
                 mde.toTextArea();
@@ -707,10 +760,6 @@
 
             noteEditor.classList.add('hidden');
             noNoteSelected.classList.remove('hidden');
-            if (pollTimer !== null) {
-                clearInterval(pollTimer);
-                pollTimer = null;
-            }
             currentSlug = null;
             setToolbarEnabled(false);
             isDirty = false;

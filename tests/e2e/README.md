@@ -42,3 +42,7 @@ restored on teardown. No test touches the live agent on port 7891.
   vendored editor globals exist, pinning sets the scratchpad, the toolbar
   enables on open, the review/history surfaces are served, and a hostile title
   renders as literal text (XSS guard).
+- Proposal review journeys seed real pending proposals through production helpers and
+  cover per-kind snapshots/diffs/context, accessible keyboard dialog behavior, keyed
+  row/focus/expander preservation, conflict dismissal, storage errors, note scope,
+  deletion, title saves, polling lifecycle, mobile layout, and markdown conversion.

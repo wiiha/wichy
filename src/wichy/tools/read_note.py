@@ -19,6 +19,7 @@ from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.notes.agent_tools import (
+    _append_proposal_outcomes,
     _read_slug,
     normalize_style,
     render_document,
@@ -117,4 +118,5 @@ class ReadNoteTool(BaseTool):
 
         # The shared block-style renderer, so this tool and read_blocks/get_block
         # never disagree about how a block is spelled.
-        return render_document(document, include_metadata=True, raw_data=True)
+        output = render_document(document, include_metadata=True, raw_data=True)
+        return _append_proposal_outcomes(slug, document, output)

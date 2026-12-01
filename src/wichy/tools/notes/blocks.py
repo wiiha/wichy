@@ -400,7 +400,7 @@ def load_document(
     return document
 
 
-def save_document(document: BlockDocument) -> None:
+def save_document(document: BlockDocument, *, touch: bool = True) -> None:
     """Write ``document`` atomically.
 
     Callers hold the document lock across the whole read-check-write sequence:
@@ -409,15 +409,66 @@ def save_document(document: BlockDocument) -> None:
     Stored block data is written back AS LOADED. Only request-supplied data is
     validated, at the point it is supplied (``replace_block``, ``insert_block``,
     ``merged_blocks``, ``create_document``).
+
+    Args:
+        document: The document to persist.
+        touch: When true (the default), stamp ``meta.updated`` with the current
+            time. A metadata-only caller passes false so a write that changed no
+            content leaves the requested timestamp unchanged.
     """
     require_valid_slug(document.meta.slug)
-    document.meta.updated = now_iso()
+    if touch:
+        document.meta.updated = now_iso()
     payload = document.model_dump(mode="json")
     atomic_write(
         str(document_path(document.meta.slug)),
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+
+
+def update_document_metadata(
+    slug: str,
+    expected_version: int | None,
+    mutate: Callable[[BlockDocument], None],
+) -> BlockDocument:
+    """Change document metadata without a revision or a version bump.
+
+    Used for edits that are presentation state rather than document content --
+    notably the per-note proposals flag -- so they must not appear in the
+    version counter or the revision log. The lock spans resolve, read, version
+    compare and write, exactly as for a content edit, so the version check still
+    means something under concurrency.
+
+    Args:
+        slug: The document slug.
+        expected_version: The version the caller believes is current, or None to
+            skip the check.
+        mutate: Called with the loaded document; its changes are persisted as-is.
+
+    Returns:
+        The document as written.
+
+    Raises:
+        InvalidSlugError: The slug is not valid.
+        DocumentNotFoundError: No document exists for the slug.
+        MarkdownDocumentError: The slug resolves to a markdown document.
+        StaleVersionError: ``expected_version`` does not match the stored version.
+    """
+    with document_lock(slug):
+        resolved = resolve_format(slug)
+        if resolved is None:
+            raise DocumentNotFoundError(f"No note found for slug '{slug}'.")
+        if resolved == FORMAT_MARKDOWN:
+            raise MarkdownDocumentError(MARKDOWN_WRITE_REFUSED)
+        document = load_document(slug)
+        if expected_version is not None and expected_version != document.meta.version:
+            raise StaleVersionError(expected_version, document.meta.version)
+        mutate(document)
+        # Metadata-only: do NOT touch meta.updated, so a no-op write leaves the
+        # timestamp and every byte of the document exactly as it was.
+        save_document(document, touch=False)
+        return document
 
 
 def block_snapshot_of(document: BlockDocument) -> list[dict[str, Any]]:
@@ -442,6 +493,8 @@ def locked_document(
     summary: str | None = None,
     extra_ops: Iterable[Mapping[str, Any]] = (),
     on_commit: Callable[[BlockDocument, dict], None] | None = None,
+    on_saved: Callable[[BlockDocument, dict], None] | None = None,
+    on_committed: Callable[[BlockDocument, dict], None] | None = None,
 ) -> Generator[BlockDocument, None, None]:
     """Hold the document lock across a read, an optional version check and a write.
 
@@ -464,6 +517,12 @@ def locked_document(
             persisted, so state that must be committed together with the version
             bump can be. A raise from it aborts the write and the append, so
             nothing is recorded.
+        on_committed: Called with the finished document and the revision entry
+            AFTER the document and revision are persisted and the browser queue
+            has been fed, still under the document lock. It is the post-commit
+            counterpart of ``on_commit``: a raise propagates as a failure even
+            though the content is already committed, and reconciliation is what
+            repairs the resulting split state.
 
     Yields:
         The loaded document.
@@ -572,6 +631,8 @@ def locked_document(
             final_slug = document.meta.slug
             set_doc_version(final_slug, document.meta.version)
             append_entry(final_slug, entry)
+            if on_saved is not None:
+                on_saved(document, entry)
             if final_slug != slug:
                 # The old slug no longer names a document, so a cached version for
                 # it would satisfy a stale check against something that is gone.
@@ -587,6 +648,12 @@ def locked_document(
                         final_slug,
                         {**op, "author": "agent", "version": document.meta.version},
                     )
+
+            if on_committed is not None:
+                # Post-commit: content, revision and browser queue are already on
+                # disk. A raise here propagates, but the caller's reconciliation
+                # (not a retry) is what repairs the outcome it failed to record.
+                on_committed(document, entry)
         finally:
             held.discard(slug)
 
@@ -766,6 +833,9 @@ def insert_block(
     author: Author,
     after_block_id: str | None = None,
     block_id: str | None = None,
+    insert_sequence: int | None = None,
+    insert_proposal_id: str | None = None,
+    insert_anchor_id: str | None = None,
 ) -> Block:
     """Insert a new block, generating a new id unless one is given.
 
@@ -777,6 +847,10 @@ def insert_block(
         after_block_id: Insert directly after this block, or at the end when
             None.
         block_id: An explicit id, or None to generate one.
+        insert_sequence: Accepted-insert sequence to stamp on the block's meta.
+        insert_proposal_id: The accepted proposal that created this block.
+        insert_anchor_id: The proposal's original anchor id, stampable even when
+            the anchor no longer exists.
 
     Returns:
         The inserted block.
@@ -794,10 +868,64 @@ def insert_block(
     block = make_block(
         block_type, data, author=author, document=document, block_id=block_id
     )
+    if insert_sequence is not None:
+        block.meta.insert_sequence = insert_sequence
+        block.meta.insert_proposal_id = insert_proposal_id
+        block.meta.insert_anchor_id = insert_anchor_id
     if after_block_id is None:
         document.blocks.append(block)
     else:
         document.blocks.insert(document.block_index(after_block_id) + 1, block)
+    return block
+
+
+def insert_block_at(
+    document: BlockDocument,
+    *,
+    block_type: str,
+    data: Mapping[str, Any],
+    author: Author,
+    index: int,
+    block_id: str | None = None,
+    insert_sequence: int | None = None,
+    insert_proposal_id: str | None = None,
+    insert_anchor_id: str | None = None,
+) -> Block:
+    """Insert a validated block at an explicit index, stamping insert provenance.
+
+    Unlike :func:`insert_block`, position is given by ``index`` rather than by a
+    surviving anchor, so an accepted insert can be placed relative to its
+    sequence-ordered siblings even when the original anchor is gone.
+
+    Raises:
+        BlockDataError: The data does not match the type's schema.
+        ValueError: An explicit ``block_id`` is already used in ``document``.
+    """
+    block = make_block(
+        block_type, data, author=author, document=document, block_id=block_id
+    )
+    if insert_sequence is not None:
+        block.meta.insert_sequence = insert_sequence
+        block.meta.insert_proposal_id = insert_proposal_id
+        block.meta.insert_anchor_id = insert_anchor_id
+    document.blocks.insert(max(0, min(index, len(document.blocks))), block)
+    if insert_sequence is not None:
+        # The chosen slot can be stale after user moves left same-anchor
+        # siblings out of sequence order. Normalize only this proposal's
+        # siblings: re-sort their objects across the very positions they
+        # already occupy, so unrelated blocks keep their indices.
+        positions = [
+            position
+            for position, sibling in enumerate(document.blocks)
+            if sibling.meta.insert_sequence is not None
+            and sibling.meta.insert_anchor_id == insert_anchor_id
+        ]
+        ordered = sorted(
+            (document.blocks[position] for position in positions),
+            key=lambda sibling: sibling.meta.insert_sequence or -1,
+        )
+        for position, sibling in zip(positions, ordered):
+            document.blocks[position] = sibling
     return block
 
 
@@ -1007,7 +1135,7 @@ def document_files(slug: str) -> list[Path]:
     require_valid_slug(slug)
     # Imported here, not at module scope: ``proposals`` imports ``notes_dir``
     # from this module, so a top-level import would be circular.
-    from wichy.tools.notes.proposals import proposals_path
+    from wichy.tools.notes.proposals import proposal_state_path, proposals_path
 
     directory = notes_dir()
     found = [
@@ -1015,6 +1143,7 @@ def document_files(slug: str) -> list[Path]:
         directory / f"{slug}.md",
         directory / f"{slug}.revisions.jsonl",
         proposals_path(slug),
+        proposal_state_path(slug),
     ]
     # Rotated logs carry a timestamp between the slug and the extension, so
     # they are matched by prefix rather than constructed.

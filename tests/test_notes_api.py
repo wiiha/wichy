@@ -2123,3 +2123,269 @@ class TestCorruptRevisionLog:
         body = response.get_json()
         assert body is not None, response.get_data(as_text=True)
         assert "mid-entry" in body["error"]
+
+
+class TestProposalStoreReadFailures:
+    """A store that cannot be read must be reported, not silently ignored."""
+
+    def _paths(self, slug):
+        from wichy.tools.notes.proposals import (
+            proposal_state_path,
+            proposals_path,
+        )
+
+        return proposals_path(slug), proposal_state_path(slug)
+
+    def test_malformed_proposals_json_returns_500_and_preserves_bytes(
+        self, client, notes_dir
+    ):
+        create(client, "Malformed", "a")
+        proposals_path, state_path = self._paths("malformed")
+        raw = b'{"p1": {"id": "p1", '
+        proposals_path.write_bytes(raw)
+
+        response = client.get(f"{PREFIX}/api/notes/malformed/proposals")
+        assert response.status_code == 500
+        body = response.get_json()
+        assert body is not None, response.get_data(as_text=True)
+        assert "error" in body
+        assert proposals_path.read_bytes() == raw
+        assert not state_path.exists()
+
+    def test_non_utf8_proposals_file_returns_500_and_preserves_bytes(
+        self, client, notes_dir
+    ):
+        create(client, "Binary", "a")
+        proposals_path, state_path = self._paths("binary")
+        raw = b"\xff\xfe\x00\x01not utf8"
+        proposals_path.write_bytes(raw)
+
+        response = client.get(f"{PREFIX}/api/notes/binary/proposals")
+        assert response.status_code == 500
+        body = response.get_json()
+        assert body is not None, response.get_data(as_text=True)
+        assert "error" in body
+        assert proposals_path.read_bytes() == raw
+        assert not state_path.exists()
+
+    def test_non_object_proposals_file_returns_500_and_preserves_bytes(
+        self, client, notes_dir
+    ):
+        create(client, "Listed", "a")
+        proposals_path, state_path = self._paths("listed")
+        raw = b'["not", "an", "object"]'
+        proposals_path.write_bytes(raw)
+
+        response = client.get(f"{PREFIX}/api/notes/listed/proposals")
+        assert response.status_code == 500
+        assert response.get_json() is not None
+        assert proposals_path.read_bytes() == raw
+        assert not state_path.exists()
+
+    def test_corrupt_aux_state_fails_the_store_listing_without_writes(
+        self, client, notes_dir
+    ):
+        create(client, "Aux", "a")
+        proposals_path, state_path = self._paths("aux")
+        proposal_bytes = b'{"p1": {"id": "p1", "kind": "delete", "block_id": "blk-x"}}'
+        proposals_path.write_bytes(proposal_bytes)
+        aux_bytes = b'{"next_sequence": 1, "unknown": true}'
+        state_path.write_bytes(aux_bytes)
+
+        response = client.get(f"{PREFIX}/api/notes/aux/proposals")
+        assert response.status_code == 500
+        body = response.get_json()
+        assert body is not None
+        assert "error" in body
+        assert proposals_path.read_bytes() == proposal_bytes
+        assert state_path.read_bytes() == aux_bytes
+
+
+class TestProposalModeMetadata:
+    """Stage 5: ``/proposals-mode`` is metadata-only and must be a true no-op.
+
+    The failure this defends against is a write path that stamps
+    ``meta.updated`` on every save: toggling the flag (or re-POSTing the value
+    it already has) would then rewrite the document with a fresh timestamp and
+    a different byte image, even though neither the version nor the blocks
+    moved. Each test snapshots every artefact -- document bytes, revision file,
+    proposal file, agent queue -- so a route that writes and then apologises is
+    caught.
+    """
+
+    PREFIX_LOCAL = "/tools/notes"
+
+    def _paths(self, slug):
+        from wichy.tools.notes.blocks import document_path
+        from wichy.tools.notes.proposals import proposals_path
+
+        return document_path(slug), proposals_path(slug), revisions_path(slug)
+
+    def _snapshot(self, client, slug):
+        """Bytes for every artefact a metadata write could disturb."""
+        from wichy.tools.notes.state import peek_agent_changes
+
+        document_path, proposals_path, rev_path = self._paths(slug)
+        body = client.get(f"{self.PREFIX_LOCAL}/api/notes/{slug}").get_json()
+
+        def _bytes(path):
+            return path.read_bytes() if path.exists() else None
+
+        return {
+            "version": body["meta"]["version"],
+            "updated": body["meta"]["updated"],
+            "blocks": body["blocks"],
+            "document": _bytes(document_path),
+            "proposals": _bytes(proposals_path),
+            "revisions": _bytes(rev_path),
+            "queue": peek_agent_changes(slug),
+        }
+
+    def _add_pending_proposal(self, slug, block_id):
+        from wichy.tools.notes.models import Proposal
+        from wichy.tools.notes.proposals import create_or_supersede
+
+        create_or_supersede(
+            slug,
+            Proposal(id="p-open", kind="delete", block_id=block_id),
+        )
+
+    def _mode_url(self, slug):
+        return f"{self.PREFIX_LOCAL}/api/notes/{slug}/proposals-mode"
+
+    def test_disable_then_enable_leaves_proposal_file_and_document_alone(self, client):
+        from wichy.tools.notes.state import queue_agent_change
+
+        slug = create(client, "Toggle", "keep me")["slug"]
+        block_id = client.get(f"{self.PREFIX_LOCAL}/api/notes/{slug}").get_json()[
+            "blocks"
+        ][0]["id"]
+        self._add_pending_proposal(slug, block_id)
+        queue_agent_change(slug, {"op": "update", "block_id": block_id, "version": 1})
+        before = self._snapshot(client, slug)
+
+        assert client.post(
+            self._mode_url(slug), json={"enabled": False}
+        ).get_json() == {"enabled": False}
+        assert client.post(self._mode_url(slug), json={"enabled": True}).get_json() == {
+            "enabled": True
+        }
+
+        after = self._snapshot(client, slug)
+        assert after["version"] == before["version"]
+        assert after["updated"] == before["updated"]
+        assert after["blocks"] == before["blocks"]
+        assert after["document"] == before["document"]
+        assert after["proposals"] == before["proposals"]
+        assert after["revisions"] == before["revisions"]
+        assert after["queue"] == before["queue"]
+
+    def test_noop_same_value_post_is_byte_identical(self, client):
+        from wichy.tools.notes.blocks import document_path
+
+        slug = create(client, "Noop", "text")["slug"]
+        # Default is enabled, so re-posting True changes nothing at all.
+        before = document_path(slug).read_bytes()
+        response = client.post(self._mode_url(slug), json={"enabled": True})
+        assert response.status_code == 200
+        assert response.get_json() == {"enabled": True}
+        assert document_path(slug).read_bytes() == before
+
+    def test_supplied_current_version_succeeds(self, client):
+        slug = create(client, "Current", "text")["slug"]
+        version = client.get(f"{self.PREFIX_LOCAL}/api/notes/{slug}").get_json()[
+            "meta"
+        ]["version"]
+        response = client.post(
+            self._mode_url(slug), json={"enabled": False, "version": version}
+        )
+        assert response.status_code == 200
+        assert response.get_json() == {"enabled": False}
+        after = client.get(f"{self.PREFIX_LOCAL}/api/notes/{slug}").get_json()
+        assert after["meta"]["version"] == version
+
+    def test_stale_version_returns_the_apply_locked_409_and_changes_nothing(
+        self, client
+    ):
+        from wichy.tools.notes.blocks import StaleVersionError
+
+        slug = create(client, "StaleMode", "text")["slug"]
+        before = self._snapshot(client, slug)
+        version = before["version"]
+        # Same payload convention as _apply_locked: str(StaleVersionError).
+        expected_error = str(StaleVersionError(99, version))
+
+        response = client.post(
+            self._mode_url(slug), json={"enabled": False, "version": 99}
+        )
+        assert response.status_code == 409
+        assert response.get_json() == {"error": expected_error}
+        assert self._snapshot(client, slug) == before
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {},
+            {"enabled": "true"},
+            {"enabled": 1},
+            {"enabled": None},
+            {"enabled": True, "version": True},
+            {"enabled": True, "version": "1"},
+        ],
+    )
+    def test_malformed_enabled_or_version_is_400(self, client, payload):
+        slug = create(client, "MalformedMode", "text")["slug"]
+        before = self._snapshot(client, slug)
+        response = client.post(self._mode_url(slug), json=payload)
+        assert response.status_code == 400
+        assert "error" in response.get_json()
+        assert self._snapshot(client, slug) == before
+
+    def test_unknown_slug_is_404(self, client):
+        response = client.post(self._mode_url("nope"), json={"enabled": False})
+        assert response.status_code == 404
+        assert "error" in response.get_json()
+
+    def test_markdown_write_is_409_and_bytes_unchanged(self, client, notes_dir):
+        make_legacy(notes_dir, "legacy", body="# H\n\ntext\n")
+        legacy_path = notes_dir / "legacy.md"
+        before = legacy_path.read_bytes()
+        response = client.post(self._mode_url("legacy"), json={"enabled": False})
+        assert response.status_code == 409
+        assert response.get_json() == {"error": MARKDOWN_WRITE_REFUSED}
+        assert legacy_path.read_bytes() == before
+
+    def test_save_oserror_is_500_and_claims_no_success(self, client, monkeypatch):
+        from wichy.tools.notes import api as notes_api
+
+        slug = create(client, "Savable", "text")["slug"]
+        before = self._snapshot(client, slug)
+
+        def boom(*args, **kwargs):
+            raise OSError("disk full")
+
+        # Patching through monkeypatch means the mock cannot leak into another
+        # test, and nothing is cached on the app or the module afterwards.
+        monkeypatch.setattr(notes_api, "update_document_metadata", boom)
+        response = client.post(self._mode_url(slug), json={"enabled": False})
+        assert response.status_code == 500
+        body = response.get_json()
+        assert body is not None, response.get_data(as_text=True)
+        assert "error" in body
+        assert "enabled" not in body
+        assert self._snapshot(client, slug) == before
+
+    def test_mode_off_still_lists_existing_pending_proposals(self, client):
+        slug = create(client, "StillListed", "text")["slug"]
+        block_id = client.get(f"{self.PREFIX_LOCAL}/api/notes/{slug}").get_json()[
+            "blocks"
+        ][0]["id"]
+        self._add_pending_proposal(slug, block_id)
+
+        response = client.post(self._mode_url(slug), json={"enabled": False})
+        assert response.status_code == 200
+        listing = client.get(f"{self.PREFIX_LOCAL}/api/notes/{slug}/proposals")
+        assert listing.status_code == 200
+        body = listing.get_json()
+        assert body["proposalsEnabled"] is False
+        assert [p["id"] for p in body["proposals"]] == ["p-open"]

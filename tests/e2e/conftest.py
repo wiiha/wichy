@@ -133,3 +133,55 @@ def fake_session() -> Callable[..., _FakeSession]:
         return _FakeSession(thread, status)
 
     return _make
+
+
+@pytest.fixture
+def proposal_note() -> Iterator[Callable[..., dict[str, Any]]]:
+    """Create real block notes and proposals through the production helpers."""
+
+    def _create(
+        title: str = "Review note",
+        *,
+        kind: str = "write",
+        block_id: str = "blk-a",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from wichy.tools.notes.agent_tools import _propose_or_none
+        from wichy.tools.notes.blocks import create_document
+        from wichy.tools.notes.models import Proposal
+
+        document = create_document(
+            title,
+            [
+                {"id": "blk-a", "type": "paragraph", "data": {"text": "old text"}},
+                {
+                    "id": "blk-b",
+                    "type": "header",
+                    "data": {"text": "Neighbor", "level": 2},
+                },
+            ],
+        )
+        proposal = Proposal(
+            id=f"proposal-{kind}",
+            kind=kind,
+            block_id=None if kind == "insert" else block_id,
+            anchor_id="blk-a" if kind == "insert" else None,
+            payload=payload
+            or (
+                {"type": "paragraph", "text": "inserted text"}
+                if kind == "insert"
+                else {"type": "header"} if kind == "change_type" else {}
+            ),
+        )
+        if kind == "write":
+            proposal.payload = payload or {"text": "proposed text"}
+        result = _propose_or_none(document.meta.slug, proposal)
+        assert result is not None and "pending review" in result.lower()
+        return {
+            "slug": document.meta.slug,
+            "title": title,
+            "proposal_id": proposal.id,
+            "block_id": block_id,
+        }
+
+    yield _create

@@ -2024,3 +2024,94 @@ class TestOnlyThePinnedNoteIsDelivered:
         set_scratchpad_slug(doc[0])
         time.sleep(0.5)
         assert len(session.root_agent.context.injected) == 1
+
+
+class TestAcceptedAcceptedProposalQueues:
+    """Accepting an ordinary proposal reuses the existing agent queue once."""
+
+    def _note(self, client):
+        from wichy.tools.notes.agent_tools import _propose_or_none
+        from wichy.tools.notes.models import Proposal
+
+        document = create_document(
+            "Queue", [{"id": "blk-a", "type": "paragraph", "data": {"text": "a"}}]
+        )
+        slug = document.meta.slug
+        assert (
+            _propose_or_none(
+                slug,
+                Proposal(
+                    id="w",
+                    kind="write",
+                    block_id="blk-a",
+                    payload={"text": "changed"},
+                ),
+            )
+            is not None
+        )
+        return slug
+
+    def test_accept_queues_exactly_one_matching_op(self, client):
+        slug = self._note(client)
+        before = peek_agent_changes(slug)
+        assert before == []
+        response = client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/w/accept", json={"version": 1}
+        )
+        assert response.status_code == 200, response.get_data(as_text=True)
+        queued = peek_agent_changes(slug)
+        assert len(queued) == 1
+        assert queued[0]["block_id"] == "blk-a"
+        assert queued[0]["op"] == "update"
+        assert queued[0]["author"] == "agent"
+        assert queued[0]["version"] == load_document(slug).meta.version
+
+    def test_a_replay_adds_no_second_op(self, client):
+        slug = self._note(client)
+        client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/w/accept", json={"version": 1}
+        )
+        queued = peek_agent_changes(slug)
+        # A repeat accept of a vanished proposal is a 404 and queues nothing.
+        response = client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/w/accept", json={"version": 2}
+        )
+        assert response.status_code == 200
+        assert response.get_json()["outcome"]["state"] == "accepted"
+        assert peek_agent_changes(slug) == queued
+
+
+class TestAcceptedNoOpAcceptQueuesNothing:
+    def test_second_insert_accept_with_existing_hint_queues_nothing(self, client):
+        from wichy.tools.notes.agent_tools import _propose_or_none
+        from wichy.tools.notes.models import Proposal
+
+        document = create_document(
+            "Queue2", [{"id": "blk-a", "type": "paragraph", "data": {"text": "a"}}]
+        )
+        slug = document.meta.slug
+
+        def propose():
+            assert (
+                _propose_or_none(
+                    slug,
+                    Proposal(
+                        id="i",
+                        kind="insert",
+                        block_id_hint="blk-new",
+                        payload={"type": "paragraph", "text": "new"},
+                    ),
+                )
+                is not None
+            )
+
+        propose()
+        client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/i/accept", json={"version": 1}
+        )
+        queued = peek_agent_changes(slug)
+        response = client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/i/accept", json={"version": 2}
+        )
+        assert response.status_code == 200, response.get_data(as_text=True)
+        assert peek_agent_changes(slug) == queued

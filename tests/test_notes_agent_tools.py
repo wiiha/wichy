@@ -25,6 +25,7 @@ import json
 import pytest
 
 from wichy.config import settings
+from wichy.tools.notes import agent_tools as agent_tools_module
 from wichy.tools.notes import set_scratchpad_state
 from wichy.tools.notes.agent_tools import (
     NO_SCRATCHPAD,
@@ -42,13 +43,24 @@ from wichy.tools.notes.agent_tools import FindBlockIdsTool, GetBlockTool, ListNo
 from wichy.tools.notes.blocks import (
     MARKDOWN_WRITE_REFUSED,
     create_document,
+    document_path,
     load_document,
     locked_document,
     replace_block,
     revisions_path,
     save_document,
 )
-from wichy.tools.notes.proposals import load_proposals, proposals_path
+from wichy.tools.notes.proposals import (
+    load_proposals,
+    proposal_state_path,
+    proposals_path,
+)
+from wichy.tools.notes.models import Proposal
+from wichy.tools.notes.proposals import (
+    MAX_TERMINAL_OUTCOMES,
+    create_or_supersede,
+    record_accepted_outcome,
+)
 from wichy.tools.notes.state import reset_state
 from wichy.tools.read_note import ReadNoteTool
 
@@ -1781,7 +1793,10 @@ class TestGetBlock:
         from_all = run(ReadNoteTool, style="block")
         one = run(GetBlockTool, block_id=ids[1])
         # The header differs (document header vs one block), the block does not.
-        assert one.split("\n", 2)[2] in from_all
+        # Both now append the proposal-mode/outcome section, so compare the block
+        # body only.
+        one_body = one.split("\n", 2)[2].split("\n\nProposal mode:")[0]
+        assert one_body in from_all
 
 
 class TestFindBlockIds:
@@ -1969,6 +1984,15 @@ class TestProposalMode:
         assert proposal.base_version == 1
         assert proposal.fingerprint is not None
 
+    def test_a_stored_proposal_has_sequence_state_and_scope(self, proposed):
+        slug, ids = proposed
+        run(WriteBlockTool, block_id=ids[0], new_content="x")
+        (proposal,) = load_proposals(slug).values()
+        assert proposal.sequence == 1
+        assert proposal.state == "pending"
+        assert proposal.scope == "write"
+        assert proposal.resolved is False
+
     def test_a_write_to_a_vanished_block_is_refused_not_proposed(self, proposed):
         slug, _ = proposed
         result = run(WriteBlockTool, block_id="blk-nope", new_content="x")
@@ -1981,3 +2005,523 @@ class TestProposalMode:
         result = run(InsertBlockTool, block_type="paragraph", new_content="x")
         assert result == MARKDOWN_WRITE_REFUSED
         assert not proposals_path("legacy").exists()
+
+    @pytest.mark.parametrize(
+        ("tool", "kwargs_for"),
+        [
+            (WriteBlockTool, lambda ids: {"block_id": ids[0], "new_content": "x"}),
+            (
+                InsertBlockTool,
+                lambda ids: {"block_type": "paragraph", "new_content": "x"},
+            ),
+            (ChangeBlockTypeTool, lambda ids: {"block_id": ids[1], "new_type": "todo"}),
+            (DeleteBlockTool, lambda ids: {"block_id": ids[2]}),
+            (MoveBlockTool, lambda ids: {"block_id": ids[3]}),
+        ],
+        ids=["write", "insert", "change_type", "delete", "move"],
+    )
+    def test_a_corrupt_proposal_store_errors_without_writing(
+        self, proposed, tool, kwargs_for
+    ):
+        slug, ids = proposed
+        seeded = run(WriteBlockTool, block_id=ids[0], new_content="seed")
+        assert "review" in seeded.lower()
+
+        corrupt = b'{"not": "a proposal", "bytes": \xff\xfe}'
+        proposals_path(slug).write_bytes(corrupt)
+        document_before = document_path(slug).read_bytes()
+        revisions_before = revisions_path(slug).read_bytes()
+
+        result = run(tool, **kwargs_for(ids))
+
+        assert "proposal store could not be read or written" in result
+        assert "Could not read proposal file" in result
+        assert proposals_path(slug).read_bytes() == corrupt
+        assert document_path(slug).read_bytes() == document_before
+        assert revisions_path(slug).read_bytes() == revisions_before
+
+
+class TestProposalNoOpsAndRefusals:
+    """Refused and no-op proposal requests leave no proposal or document trace."""
+
+    @pytest.fixture
+    def proposed(self, notes_dir):
+        document = create_document(
+            "Shared",
+            [
+                {"type": "paragraph", "data": {"text": "one"}},
+                {"type": "paragraph", "data": {"text": "two"}},
+                {"type": "question", "data": {"text": "which?", "answered": False}},
+                {"type": "todo", "data": {"text": "a task"}},
+            ],
+        )
+        set_scratchpad_state(document.meta.slug)
+        return document.meta.slug, [b.id for b in document.blocks]
+
+    @pytest.fixture
+    def untouched(self, proposed):
+        slug, ids = proposed
+        document_path_before = document_path(slug).read_bytes()
+        revisions_before = revisions_path(slug).read_bytes()
+        version_before = load_document(slug).meta.version
+        return slug, ids, document_path_before, revisions_before, version_before
+
+    def assert_untouched(self, slug, doc_before, rev_before, version_before):
+        assert not proposals_path(slug).exists()
+        assert not proposal_state_path(slug).exists()
+        assert document_path(slug).read_bytes() == doc_before
+        assert revisions_path(slug).read_bytes() == rev_before
+        assert load_document(slug).meta.version == version_before
+        assert load_proposals(slug) == {}
+
+    def test_noop_write_is_refused_and_writes_nothing(self, proposed, untouched):
+        slug, ids, doc_before, rev_before, version_before = untouched
+        result = run(WriteBlockTool, block_id=ids[0], new_content="one")
+        assert result == f"Block {ids[0]} already has that content (nothing changed)."
+        self.assert_untouched(slug, doc_before, rev_before, version_before)
+
+    @pytest.mark.parametrize(
+        ("tool", "kwargs_for", "expected"),
+        [
+            (
+                ChangeBlockTypeTool,
+                lambda ids: {"block_id": ids[0], "new_type": "paragraph"},
+                lambda ids: f"Block {ids[0]} is already a paragraph (nothing changed).",
+            ),
+            (
+                AnswerQuestionTool,
+                lambda ids: {"block_id": ids[2]},
+                lambda ids: f"Block {ids[2]} is already marked answered.",
+            ),
+        ],
+        ids=["change_type", "answer"],
+    )
+    def test_other_noop_requests_are_refused(
+        self, proposed, untouched, tool, kwargs_for, expected
+    ):
+        slug, ids, doc_before, rev_before, version_before = untouched
+        if tool is AnswerQuestionTool:
+            answered = load_document(slug)
+            answered.get_block(ids[2]).data["answered"] = True
+            save_document(answered)
+            doc_before = document_path(slug).read_bytes()
+            rev_before = revisions_path(slug).read_bytes()
+            version_before = load_document(slug).meta.version
+        result = run(tool, **kwargs_for(ids))
+        assert result == expected(ids)
+        self.assert_untouched(slug, doc_before, rev_before, version_before)
+
+    @pytest.mark.parametrize("expected", [0, 999])
+    def test_a_mismatched_expected_version_is_stale(
+        self, proposed, untouched, expected
+    ):
+        slug, ids, doc_before, rev_before, version_before = untouched
+        actual = load_document(slug).meta.version
+        result = run(
+            WriteBlockTool,
+            block_id=ids[0],
+            new_content="changed",
+            expected_version=expected,
+        )
+        assert (
+            f"The note changed since you read it (you expected v{expected}, "
+            f"it is now v{actual})." in result
+        )
+        self.assert_untouched(slug, doc_before, rev_before, version_before)
+
+    def test_a_mismatched_expected_version_does_not_supersede(self, proposed):
+        slug, ids = proposed
+        run(WriteBlockTool, block_id=ids[0], new_content="first")
+        stored = load_proposals(slug)
+        (first,) = stored
+        actual = load_document(slug).meta.version
+        result = run(
+            WriteBlockTool,
+            block_id=ids[0],
+            new_content="second",
+            expected_version=actual + 1,
+        )
+        assert "changed since you read it" in result
+        after = load_proposals(slug)
+        assert list(after) == [first]
+        assert after[first].state == "pending"
+        assert after[first].outcome is None
+
+    def test_a_matching_expected_version_creates_a_proposal(self, proposed):
+        slug, ids = proposed
+        actual = load_document(slug).meta.version
+        result = run(
+            WriteBlockTool,
+            block_id=ids[0],
+            new_content="changed",
+            expected_version=actual,
+        )
+        assert "pending review" in result
+        (proposal,) = load_proposals(slug).values()
+        assert proposal.base_version == actual
+        assert load_document(slug).get_block(ids[0]).data["text"] == "one"
+        assert load_document(slug).meta.version == actual
+
+    @pytest.mark.parametrize(
+        ("tool", "kwargs"),
+        [
+            (InsertBlockTool, {"block_type": "paragraph", "new_content": "x"}),
+            (MoveBlockTool, {}),
+        ],
+        ids=["insert_missing_anchor", "move_missing_anchor"],
+    )
+    def test_a_missing_anchor_is_refused(self, proposed, untouched, tool, kwargs):
+        slug, ids, doc_before, rev_before, version_before = untouched
+        if tool is InsertBlockTool:
+            result = run(tool, after_block_id="blk-nope", **kwargs)
+            assert result == (
+                "Cannot insert after 'blk-nope': no such block. "
+                "Read the document to see the current block ids."
+            )
+        else:
+            result = run(tool, block_id=ids[0], after_block_id="blk-nope", **kwargs)
+            assert result == "Cannot move after 'blk-nope': no such block."
+        self.assert_untouched(slug, doc_before, rev_before, version_before)
+
+    def test_a_self_move_is_refused(self, proposed, untouched):
+        slug, ids, doc_before, rev_before, version_before = untouched
+        result = run(MoveBlockTool, block_id=ids[0], after_block_id=ids[0])
+        assert result == "A block cannot be moved after itself."
+        self.assert_untouched(slug, doc_before, rev_before, version_before)
+
+    def test_a_colliding_hint_is_regenerated_until_free(self, proposed, monkeypatch):
+        slug, ids = proposed
+        taken, free = ids[0], "blk-free"
+        sequence = iter([taken, taken, free, "blk-later"])
+        monkeypatch.setattr(agent_tools_module, "_new_block_id", lambda: next(sequence))
+        result = run(InsertBlockTool, block_type="paragraph", new_content="new")
+        assert "pending review" in result
+        (proposal,) = load_proposals(slug).values()
+        assert proposal.block_id_hint == free
+        assert not load_document(slug).has_block(free)
+
+    def test_answer_uses_the_answer_scope_and_reports_the_stored_id(self, proposed):
+        slug, ids = proposed
+        result = run(AnswerQuestionTool, block_id=ids[2])
+        (proposal,) = load_proposals(slug).values()
+        assert result == (
+            f"I proposed an edit to the pinned note (rewriting a block). "
+            f"Proposal {proposal.id} is pending review; nothing has changed yet. "
+            "The user decides whether to accept it."
+        )
+        assert proposal.scope == "answer"
+        assert proposal.payload == {"answer": True}
+        assert proposal.state == "pending"
+        assert proposal.resolved is False
+        assert load_document(slug).get_block(ids[2]).data["answered"] is False
+
+
+class TestDirectModeNoOpAndRefusals:
+    """The same refused requests keep their direct-mode behavior."""
+
+    @pytest.fixture
+    def direct(self, notes_dir):
+        document = create_document(
+            "Direct",
+            [
+                {"type": "paragraph", "data": {"text": "one"}},
+                {"type": "paragraph", "data": {"text": "two"}},
+            ],
+        )
+        document.meta.proposals_enabled = False
+        save_document(document)
+        set_scratchpad_state(document.meta.slug)
+        return document.meta.slug, [b.id for b in document.blocks]
+
+    def test_a_noop_write_still_reports_nothing_changed(self, direct):
+        slug, ids = direct
+        before = load_document(slug).meta.version
+        result = run(WriteBlockTool, block_id=ids[0], new_content="one")
+        assert result == f"Block {ids[0]} already has that content (nothing changed)."
+        assert load_document(slug).meta.version == before
+
+    def test_a_stale_write_still_reports_stale(self, direct):
+        slug, ids = direct
+        actual = load_document(slug).meta.version
+        result = run(
+            WriteBlockTool,
+            block_id=ids[0],
+            new_content="changed",
+            expected_version=actual + 1,
+        )
+        assert "changed since you read it" in result
+        assert load_document(slug).get_block(ids[0]).data["text"] == "one"
+        assert load_document(slug).meta.version == actual
+
+    def test_a_missing_anchor_still_reports_the_same_message(self, direct):
+        slug, ids = direct
+        before = load_document(slug)
+        result = run(
+            InsertBlockTool,
+            block_type="paragraph",
+            new_content="x",
+            after_block_id="blk-nope",
+        )
+        assert "Cannot insert after 'blk-nope': no such block." in result
+        after = load_document(slug)
+        assert after.meta.version == before.meta.version
+        assert [b.data for b in after.blocks] == [b.data for b in before.blocks]
+
+
+# ---------------------------------------------------------------------------
+# Stage 6: proposal outcome continuity on successful reads
+# ---------------------------------------------------------------------------
+
+
+from contextlib import contextmanager  # noqa: E402
+
+
+@contextmanager
+def _actual_context(context):
+    """Establish a real execution context for one tool call."""
+    from wichy.tools.notes import execution
+
+    reset = execution.execution_hook(execution.execution_kwargs(context, "root"))
+    try:
+        yield context
+    finally:
+        reset()
+
+
+class _RealContext:
+    """Minimal stands-in only where a ContextHandler is unavailable; real tests
+    below use ``ContextHandler`` itself."""
+
+
+def _add_terminal(slug, proposal_id, kind="delete", **kwargs):
+    proposal = Proposal(
+        id=proposal_id,
+        kind=kind,
+        block_id=kwargs.pop("block_id", f"blk-{proposal_id}"),
+        resolved=True,
+        **kwargs,
+    )
+    return create_or_supersede(slug, proposal)
+
+
+@pytest.fixture
+def outcome_note(notes_dir):
+    document = create_document(
+        "Outcomes",
+        [
+            {"type": "paragraph", "data": {"text": "one"}},
+            {"type": "paragraph", "data": {"text": "two"}},
+        ],
+    )
+    set_scratchpad_state(document.meta.slug)
+    return document.meta.slug, [b.id for b in document.blocks]
+
+
+@pytest.fixture
+def real_context(tmp_path, monkeypatch):
+    """A real ContextHandler persisted under a temporary contexts directory."""
+    from wichy.context.handler import ContextHandler
+
+    monkeypatch.setattr(
+        "wichy.context.handler.settings.contexts_dir", tmp_path / "contexts"
+    )
+    ctx = ContextHandler()
+    ctx.append({"role": "user", "content": "hi"})
+    return ctx
+
+
+def _outcome_lines(result):
+    return [line for line in result.splitlines() if line.startswith("- ")]
+
+
+class TestOutcomeContinuity:
+    def test_all_four_read_tools_expose_mode_and_outcome(
+        self, outcome_note, real_context
+    ):
+        slug, ids = outcome_note
+        _add_terminal(slug, "p-rejected")
+        calls = {
+            "read_note": lambda: run(ReadNoteTool, style="block"),
+            "read_blocks": lambda: run(ReadBlocksTool),
+            "get_block": lambda: run(GetBlockTool, block_id=ids[0]),
+            "find_block_id_for_string": lambda: run(FindBlockIdsTool, search_str="one"),
+        }
+        for index, (name, call) in enumerate(calls.items()):
+            with _actual_context(real_context):
+                result = call()
+            assert "Proposal mode: enabled" in result, name
+            if index == 0:
+                assert "p-rejected: rejected (sequence 1)" in result, name
+            else:
+                assert "p-rejected" not in result, name
+            assert "replacement=" not in result and "applied=" not in result
+
+    def test_read_note_markdown_style_is_unchanged(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-rejected")
+        with _actual_context(real_context):
+            result = run(ReadNoteTool)
+        assert "Proposal mode:" not in result
+        assert "p-rejected" not in result
+        assert not [e for e in real_context.logs if e.get("kind")]
+
+    def test_each_outcome_returned_exactly_once_per_context(
+        self, outcome_note, real_context
+    ):
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-once")
+        with _actual_context(real_context):
+            first = run(ReadNoteTool, style="block")
+            second = run(ReadNoteTool, style="block")
+        assert "p-once: rejected (sequence 1)" in first
+        assert "p-once" not in second
+        assert "Proposal mode: enabled" in second
+        cursor_logs = [e for e in real_context.logs if e.get("kind")]
+        assert len(cursor_logs) == 1
+        assert cursor_logs[0]["slug"] == slug
+        assert cursor_logs[0]["last_sequence"] == 1
+
+    def test_a_second_new_outcome_later_is_returned_alone(
+        self, outcome_note, real_context
+    ):
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-first")
+        with _actual_context(real_context):
+            run(ReadNoteTool, style="block")
+            _add_terminal(slug, "p-second")
+            later = run(ReadNoteTool, style="block")
+        assert "p-first" not in later
+        assert "p-second: rejected (sequence 2)" in later
+
+    def test_two_contexts_are_independent(self, outcome_note, tmp_path, monkeypatch):
+        from wichy.context.handler import ContextHandler
+
+        monkeypatch.setattr(
+            "wichy.context.handler.settings.contexts_dir", tmp_path / "contexts"
+        )
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-shared")
+        first = ContextHandler()
+        first.append({"role": "user", "content": "a"})
+        second = ContextHandler(custom_suffix="other")
+        second.append({"role": "user", "content": "b"})
+        with _actual_context(first):
+            one = run(ReadNoteTool, style="block")
+        with _actual_context(second):
+            two = run(ReadNoteTool, style="block")
+        with _actual_context(first):
+            again = run(ReadNoteTool, style="block")
+        assert "p-shared" in one and "p-shared" in two
+        assert "p-shared" not in again
+
+    def test_missing_context_repeats_without_writing_any_log(
+        self, outcome_note, real_context
+    ):
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-nocontext")
+        # No execution context established at all.
+        first = run(ReadNoteTool, style="block")
+        second = run(ReadNoteTool, style="block")
+        assert "p-nocontext" in first and "p-nocontext" in second
+        assert not [e for e in real_context.logs if e.get("kind")]
+
+    def test_cursor_survives_save_reload_and_compaction(
+        self, outcome_note, real_context
+    ):
+        from wichy.context.handler import context_from_file
+
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-persist")
+        with _actual_context(real_context):
+            assert "p-persist" in run(ReadNoteTool, style="block")
+
+        # Compaction re-persists every line, rebuilding logs from disk.
+        real_context.tick()
+        reloaded = context_from_file(real_context.path)
+        with _actual_context(reloaded):
+            result = run(ReadNoteTool, style="block")
+        assert "p-persist" not in result
+        assert "Proposal mode: enabled" in result
+        assert len([e for e in reloaded.logs if e.get("kind")]) == 1
+
+    def test_mode_off_and_no_outcomes_shows_mode_only(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        document = load_document(slug)
+        document.meta.proposals_enabled = False
+        save_document(document)
+        with _actual_context(real_context):
+            result = run(ReadNoteTool, style="block")
+        assert "Proposal mode: disabled" in result
+        assert _outcome_lines(result) == []
+
+    def test_missing_proposal_file_is_normal_empty(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        assert not proposals_path(slug).exists()
+        with _actual_context(real_context):
+            result = run(ReadNoteTool, style="block")
+        assert "Proposal mode: enabled" in result
+        assert _outcome_lines(result) == []
+        assert not [e for e in real_context.logs if e.get("kind")]
+
+    def test_superseded_and_accepted_ids_are_reported(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        create_or_supersede(slug, Proposal(id="p-old", kind="delete", block_id="blk-x"))
+        create_or_supersede(slug, Proposal(id="p-new", kind="delete", block_id="blk-x"))
+        create_or_supersede(
+            slug, Proposal(id="p-accepted", kind="delete", block_id="blk-y")
+        )
+        record_accepted_outcome(
+            slug,
+            "p-accepted",
+            applied_version=4,
+            applied_block_id="blk-y",
+        )
+        with _actual_context(real_context):
+            result = run(ReadNoteTool, style="block")
+        assert "p-old: superseded" in result
+        assert "replacement=p-new" in result
+        assert "p-accepted: accepted" in result
+        assert "applied=blk-y" in result
+        # The still-pending replacement is not an outcome.
+        assert "p-new:" not in result
+
+    def test_fifty_outcome_bound(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        for index in range(MAX_TERMINAL_OUTCOMES + 5):
+            _add_terminal(slug, f"p-{index:03d}")
+        with _actual_context(real_context):
+            result = run(ReadNoteTool, style="block")
+        lines = _outcome_lines(result)
+        assert len(lines) == MAX_TERMINAL_OUTCOMES
+        # Oldest pruned: the retained set starts after the first five.
+        assert "p-000" not in result
+        assert "p-054" in result
+
+    def test_corrupt_store_errors_without_advancing(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-safe")
+        good = proposals_path(slug).read_text(encoding="utf-8")
+        proposals_path(slug).write_bytes(b'{"bad": "bytes", "x": \xff\xfe}')
+        with _actual_context(real_context):
+            failed = run(ReadNoteTool, style="block")
+        assert "Proposal outcomes could not be read" in failed
+        assert "p-safe" not in failed
+        assert not [e for e in real_context.logs if e.get("kind")]
+
+        proposals_path(slug).write_text(good, encoding="utf-8")
+        with _actual_context(real_context):
+            recovered = run(ReadNoteTool, style="block")
+        assert "p-safe: rejected" in recovered
+
+    def test_no_match_reads_do_not_advance(self, outcome_note, real_context):
+        slug, _ = outcome_note
+        _add_terminal(slug, "p-await")
+        with _actual_context(real_context):
+            missing = run(FindBlockIdsTool, search_str="not-there")
+            unknown = run(GetBlockTool, block_id="blk-missing")
+            empty = run(ReadBlocksTool, filter_type="delimiter")
+        for result in (missing, unknown, empty):
+            assert "p-await" not in result
+        assert not [e for e in real_context.logs if e.get("kind")]
+        with _actual_context(real_context):
+            assert "p-await" in run(ReadNoteTool, style="block")

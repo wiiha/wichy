@@ -752,12 +752,16 @@ def has_state(slug: str) -> bool:
         True when a lock, queued ops, a buffered notification, a cached version,
         an injection mark, or a proposal file exists for the slug.
     """
-    # Imported here, not at module scope: ``proposals`` imports this package's
-    # blocks module, and this module is imported by blocks.
-    from wichy.tools.notes.proposals import proposals_path
+    # Resolve the configured directory directly rather than through proposals:
+    # importing proposals loads this package's blocks module, and blocks imports
+    # this module. Paths are joined, never created, so a check has no side effect.
+    from wichy.config.settings import settings
+
+    directory = settings.notes_dir
 
     # Checked BEFORE the lock: this lock is never held across file I/O.
-    has_proposals = proposals_path(slug).exists()
+    has_proposals = (directory / f"{slug}.proposals.json").exists()
+    has_proposal_state = (directory / f"{slug}.proposal-state.json").exists()
 
     with _state_lock:
         return (
@@ -767,6 +771,7 @@ def has_state(slug: str) -> bool:
             or slug in doc_versions
             or slug in last_injected
             or has_proposals
+            or has_proposal_state
         )
 
 

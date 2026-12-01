@@ -22,6 +22,7 @@ into the agent's own context, or a turn would be reacting to itself.
 
 from __future__ import annotations
 
+import copy
 import difflib
 from typing import Any, Callable, Iterable, Mapping
 
@@ -51,6 +52,7 @@ from wichy.tools.notes.blocks import (
     document_lock,
     generate_slug,
     insert_block,
+    insert_block_at,
     list_documents,
     load_document,
     locked_document,
@@ -63,9 +65,20 @@ from wichy.tools.notes.blocks import (
     replace_block,
     resolve_format,
     slug_exists,
+    update_document_metadata,
 )
 from wichy.tools.notes.proposals import (
+    ProposalStoreError,
+    accepted_outcome_payload,
+    insert_position,
+    list_review_payloads,
+    load_proposal_state,
     load_proposals,
+    proposal_conflict_reason,
+    record_accepted_outcome,
+    record_recovery,
+    reconcile_applying,
+    resolve_proposal,
     save_proposals,
 )
 from wichy.tools.notes.markdown import (
@@ -80,6 +93,7 @@ from wichy.tools.notes.models import (
     Author,
     BlockDataError,
     BlockDocument,
+    ProposalTerminalState,
     is_valid_slug,
     now_iso,
 )
@@ -96,7 +110,6 @@ from wichy.tools.notes.state import (
     note_injected,
     peek_pending_notification,
     pending_notification_version,
-    queue_agent_change,
     set_doc_version,
     set_notify_flush,
     set_notify_settle_seconds,
@@ -110,9 +123,7 @@ from wichy.tools.notes.revisions import (
     RevisionNotFoundError,
     append_entry,
     browse_entries_with_filters,
-    diff_ops,
     get_revision,
-    prepare_revision,
     replay_matches_document,
     restore_document,
     revert_document,
@@ -383,7 +394,7 @@ def _build_document(
         set_doc_version,
     )
     from wichy.tools.notes.models import BlockDocument, DocumentMeta
-    from wichy.tools.notes.revisions import append_entry, baseline_entry
+    from wichy.tools.notes.revisions import baseline_entry
 
     if not title or not title.strip():
         raise ValueError("A document needs a title.")
@@ -1235,43 +1246,71 @@ def register_routes(bp: Blueprint):
         def mutate(document):
             document.meta.proposals_enabled = enabled
 
-        document, error = _apply_locked(slug, expected, "user", mutate)
-        if error is not None:
-            return error
+        # Metadata-only: this must not bump the version or append a revision,
+        # so it goes through update_document_metadata rather than _apply_locked.
+        try:
+            document = update_document_metadata(slug, expected, mutate)
+        except InvalidSlugError as e:
+            return _error(str(e), 400)
+        except DocumentNotFoundError:
+            return _error(NOT_FOUND, 404)
+        except MarkdownDocumentError:
+            return _error(MARKDOWN_WRITE_REFUSED, 409)
+        except StaleVersionError as e:
+            return _error(str(e), 409)
+        except (InvalidDocumentError, UnicodeDecodeError, OSError) as e:
+            return _error(f"Note '{slug}' could not be read: {e}", 500)
+
         return jsonify({"enabled": bool(document.meta.proposals_enabled)})
 
-    def _open_proposals(slug: str) -> list[dict]:
-        """Unresolved proposals, in id order."""
-        proposals = load_proposals(slug)
-        return [
-            proposal.model_dump()
-            for proposal in sorted(proposals.values(), key=lambda p: p.id)
-            if not proposal.resolved
-        ]
+    def _open_proposals(
+        slug: str, document: BlockDocument | None = None
+    ) -> list[dict[str, Any]]:
+        """Pending proposals with review context, in display order."""
+        if document is None:
+            with document_lock(slug):
+                return list_review_payloads(load_proposals(slug), load_document(slug))
+        return list_review_payloads(load_proposals(slug), document)
 
     @bp.route("/api/notes/<slug>/proposals")
     def list_proposals(slug: str):
-        """List unresolved proposals and the document version they belong to."""
+        """List pending proposals and the version of the document read with them."""
         invalid = _validate_slug(slug)
         if invalid is not None:
             return invalid
 
         try:
-            document = load_document(slug)
+            with document_lock(slug):
+                document = load_document(slug)
+                reconcile_applying(slug, document)
+                load_proposal_state(slug)
+                proposals = _open_proposals(slug, document)
+                version = document.meta.version
+                enabled = bool(document.meta.proposals_enabled)
         except InvalidSlugError as e:
             return _error(str(e), 400)
         except DocumentNotFoundError:
             return _error(NOT_FOUND, 404)
+        except ProposalStoreError as e:
+            return _error(f"The proposal store could not be read: {e}", 500)
         except (InvalidDocumentError, UnicodeDecodeError, OSError) as e:
             return _error(f"Note '{slug}' could not be read: {e}", 500)
 
         return jsonify(
-            {"proposals": _open_proposals(slug), "version": document.meta.version}
+            {"proposals": proposals, "version": version, "proposalsEnabled": enabled}
         )
 
     @bp.route("/api/notes/<slug>/proposals/<proposal_id>/reject", methods=["POST"])
     def reject_proposal(slug: str, proposal_id: str):
-        """Discard a pending proposal. The document is never touched."""
+        """Record a rejection, or dismiss a conflicted pending proposal.
+
+        The document is never touched: a normal pending proposal becomes
+        ``rejected`` and a conflicted pending proposal becomes ``dismissed`` --
+        the latter is how a conflicted item is cleared without a separate route.
+        Both outcomes are durable, and an already-terminal proposal is never
+        rewritten. Terminal items other than rejected/dismissed (accepted or
+        superseded) cannot be rejected and answer a structured 409.
+        """
         invalid = _validate_slug(slug)
         if invalid is not None:
             return invalid
@@ -1281,215 +1320,294 @@ def register_routes(bp: Blueprint):
 
         # Under the lock: the proposals file is the sole authority, so a bare
         # read-modify-write would lose a proposal an agent stored concurrently.
-        with document_lock(slug):
-            try:
+        try:
+            with document_lock(slug):
                 document = load_document(slug)
-            except (InvalidDocumentError, UnicodeDecodeError, OSError) as e:
-                return _error(f"Note '{slug}' could not be read: {e}", 500)
+                reconcile_applying(slug, document)
+                proposals = load_proposals(slug)
+                proposal = proposals.get(proposal_id)
+                if proposal is None:
+                    return _error("Proposal not found", 404)
 
-            proposals = load_proposals(slug)
-            proposal = proposals.get(proposal_id)
-            if proposal is None or proposal.resolved:
-                return _error("Proposal not found", 404)
+                if proposal.state in ("rejected", "dismissed"):
+                    # Already decided: return the stored outcome, write nothing.
+                    outcome = (
+                        proposal.outcome.model_dump()
+                        if proposal.outcome is not None
+                        else {"state": proposal.state}
+                    )
+                    return jsonify(
+                        {
+                            "proposals": list_review_payloads(
+                                load_proposals(slug), document
+                            ),
+                            "version": document.meta.version,
+                            "outcome": outcome,
+                        }
+                    )
 
-            del proposals[proposal_id]
-            save_proposals(slug, proposals)
-            return jsonify(
-                {"proposals": _open_proposals(slug), "version": document.meta.version}
-            )
+                if proposal.resolved or proposal.state != "pending":
+                    # Accepted or superseded work must not be silently rewritten.
+                    reviewed = copy.deepcopy(proposal)
+                    reviewed.state = "pending"
+                    reviewed.resolved = False
+                    reviewed.outcome = None
+                    affected_items = list_review_payloads(
+                        {proposal.id: reviewed}, document
+                    )
+                    affected = (
+                        affected_items[0] if affected_items else proposal.model_dump()
+                    )
+                    return (
+                        jsonify(
+                            {
+                                "error": "The proposal cannot be rejected.",
+                                "reason": "proposal_invalid",
+                                "proposal": affected,
+                                "proposals": list_review_payloads(
+                                    load_proposals(slug), document
+                                ),
+                                "version": document.meta.version,
+                            }
+                        ),
+                        409,
+                    )
+
+                reason = proposal_conflict_reason(proposal, document)
+                state: ProposalTerminalState = (
+                    "dismissed" if reason is not None else "rejected"
+                )
+                resolve_proposal(slug, proposal_id, state=state)
+                terminal = load_proposals(slug)[proposal_id]
+                outcome = (
+                    terminal.outcome.model_dump()
+                    if terminal.outcome is not None
+                    else {"state": terminal.state}
+                )
+                return jsonify(
+                    {
+                        "proposals": list_review_payloads(
+                            load_proposals(slug), document
+                        ),
+                        "version": document.meta.version,
+                        "outcome": outcome,
+                    }
+                )
+        except DocumentNotFoundError:
+            return _error(NOT_FOUND, 404)
+        except ProposalStoreError as e:
+            return _error(f"The proposal store could not be read: {e}", 500)
+        except (InvalidDocumentError, UnicodeDecodeError, OSError) as e:
+            return _error(f"Note '{slug}' could not be read: {e}", 500)
 
     @bp.route("/api/notes/<slug>/proposals/<proposal_id>/accept", methods=["POST"])
     def accept_proposal(slug: str, proposal_id: str):
-        """Apply a pending proposal to the document, as one agent revision."""
+        """Apply one valid proposal and retain its accepted outcome."""
         invalid = _validate_slug(slug)
         if invalid is not None:
             return invalid
-
         data = _json_body()
         if data is None:
             return _error("The request body must be a JSON object.", 400)
-        expected, version_error = _expected_version(data)
+        _expected, version_error = _expected_version(data)
         if version_error is not None:
             return _error(version_error, 400)
 
         from wichy.tools.notes.agent_tools import convert_data, text_to_data
-        from wichy.tools.notes.proposals import fingerprint_block
 
-        def write_payload(block, payload):
-            # The answer flag belongs to notes_answer_question, which stores no
-            # text; everything else replaces the block's content.
-            if "answer" in payload:
-                if block.type != "question":
-                    raise BlockNotFoundError(
-                        f"Block '{block.id}' is a {block.type}, not a question."
+        def remaining(document: BlockDocument) -> list[dict[str, Any]]:
+            return list_review_payloads(load_proposals(slug), document)
+
+        def success(document: BlockDocument, proposal, noop: bool):
+            outcome = accepted_outcome_payload(proposal)
+            return jsonify(
+                {
+                    "proposals": remaining(document),
+                    "version": document.meta.version,
+                    "applied": {
+                        "block_id": outcome.get("applied_block_id"),
+                        "noop": noop,
+                    },
+                    "outcome": outcome,
+                }
+            )
+
+        def conflict(document: BlockDocument, proposal, reason: str):
+            reviewed = copy.deepcopy(proposal)
+            reviewed.state = "pending"
+            reviewed.resolved = False
+            reviewed.outcome = None
+            affected_items = list_review_payloads({proposal.id: reviewed}, document)
+            affected = affected_items[0] if affected_items else proposal.model_dump()
+            return (
+                jsonify(
+                    {
+                        "error": "The proposal conflicts with the current document.",
+                        "reason": reason,
+                        "proposal": affected,
+                        "proposals": remaining(document),
+                        "version": document.meta.version,
+                    }
+                ),
+                409,
+            )
+
+        def mutate(document: BlockDocument, proposal):
+            if proposal.kind == "insert":
+                after = proposal.review.after if proposal.review else None
+                if (
+                    after is None
+                    or after.type is None
+                    or after.data is None
+                    or proposal.sequence is None
+                ):
+                    raise ValueError(
+                        "The insert proposal lacks a complete review snapshot."
                     )
-                return "question", {
-                    **block.data,
-                    "answered": bool(payload.get("answer")),
-                }
-            return block.type, text_to_data(block.type, str(payload.get("text") or ""))
+                index = insert_position(document, proposal.anchor_id, proposal.sequence)
+                if index is None:
+                    raise BlockNotFoundError("The insert anchor no longer exists.")
+                return insert_block_at(
+                    document,
+                    block_type=after.type,
+                    data=after.data,
+                    author="agent",
+                    index=index,
+                    block_id=proposal.block_id_hint,
+                    insert_sequence=proposal.sequence,
+                    insert_proposal_id=proposal.id,
+                    insert_anchor_id=proposal.anchor_id,
+                )
+            target = document.get_block(proposal.block_id or "")
+            if target is None:
+                raise BlockNotFoundError("The proposal target no longer exists.")
+            if proposal.kind == "write":
+                if "answer" in proposal.payload:
+                    data = {**target.data, "answered": True}
+                    block_type = "question"
+                else:
+                    block_type = target.type
+                    data = text_to_data(
+                        target.type, str(proposal.payload.get("text") or "")
+                    )
+                return replace_block(
+                    document,
+                    target.id,
+                    data=data,
+                    author="agent",
+                    block_type=block_type,
+                )
+            if proposal.kind == "change_type":
+                block_type = str(proposal.payload["type"])
+                return replace_block(
+                    document,
+                    target.id,
+                    data=convert_data(target.type, target.data, block_type),
+                    author="agent",
+                    block_type=block_type,
+                )
+            if proposal.kind == "delete":
+                return delete_block(document, target.id)
+            if proposal.kind == "move":
+                return move_block(
+                    document,
+                    target.id,
+                    after_block_id=proposal.payload.get("after_block_id"),
+                )
+            raise ValueError(f"Unknown proposal kind '{proposal.kind}'.")
 
-        def insert_payload(payload):
-            block_type = str(payload.get("type") or "paragraph")
-            if block_type == "question":
-                return block_type, {
-                    "text": str(payload.get("text") or ""),
-                    "answered": False,
-                }
-            return block_type, text_to_data(block_type, str(payload.get("text") or ""))
-
-        noop = False
-        block_id_result = None
         try:
             with document_lock(slug):
-                try:
-                    fmt = resolve_format(slug)
-                    if fmt is None:
-                        raise DocumentNotFoundError(f"No note found for slug '{slug}'.")
-                    if fmt == FORMAT_MARKDOWN:
-                        raise MarkdownDocumentError(MARKDOWN_WRITE_REFUSED)
+                fmt = resolve_format(slug)
+                if fmt is None:
+                    raise DocumentNotFoundError(slug)
+                if fmt == FORMAT_MARKDOWN:
+                    raise MarkdownDocumentError(MARKDOWN_WRITE_REFUSED)
+                document = load_document(slug)
+                reconcile_applying(slug, document)
+                proposals = load_proposals(slug)
+                proposal = proposals.get(proposal_id)
+                if proposal is None:
+                    return _error("Proposal not found", 404)
+                if proposal.state == "accepted":
+                    return success(document, proposal, True)
+                if proposal.resolved or proposal.state != "pending":
+                    return conflict(document, proposal, "proposal_invalid")
 
-                    document = load_document(slug)
+                reason = proposal_conflict_reason(proposal, document)
+                if proposal.kind == "insert" and proposal.block_id_hint:
+                    existing = document.get_block(proposal.block_id_hint)
+                    after = proposal.review.after if proposal.review else None
+                    if existing is not None and (
+                        after is None
+                        or existing.type != after.type
+                        or dict(existing.data) != dict(after.data or {})
+                    ):
+                        reason = "proposal_invalid"
+                if reason is not None:
+                    return conflict(document, proposal, reason)
 
-                    proposals = load_proposals(slug)
-                    proposal = proposals.get(proposal_id)
-                    if proposal is None or proposal.resolved:
-                        return _error("Proposal not found", 404)
+                trial = copy.deepcopy(document)
+                changed = mutate(trial, proposal)
+                if block_snapshot_of(trial) == block_snapshot_of(document):
+                    accepted = record_accepted_outcome(
+                        slug,
+                        proposal_id,
+                        applied_version=None,
+                        applied_block_id=changed.id,
+                    )
+                    return success(document, accepted or proposal, True)
 
-                    if expected is not None and document.meta.version != expected:
-                        raise StaleVersionError(expected, document.meta.version)
+                proposal.state = "applying"
+                proposal.resolved = False
+                proposal.outcome = None
+                save_proposals(slug, proposals)
+                applied_block_id = changed.id
 
-                    before_snapshot = block_snapshot_of(document)
-                    if proposal.kind == "insert":
-                        if proposal.block_id_hint and document.has_block(
-                            proposal.block_id_hint
-                        ):
-                            noop = True
-                            block_id_result = proposal.block_id_hint
-                        else:
-                            created = insert_block(
-                                document,
-                                block_type=insert_payload(proposal.payload)[0],
-                                data=insert_payload(proposal.payload)[1],
-                                author="agent",
-                                after_block_id=proposal.anchor_id,
-                                block_id=proposal.block_id_hint or None,
-                            )
-                            block_id_result = created.id
-                    else:
-                        if proposal.block_id is None:
-                            return _error("Proposal targets no block", 409)
-                        target = document.get_block(proposal.block_id)
-                        if target is None:
-                            raise BlockNotFoundError(
-                                f"Block '{proposal.block_id}' no longer exists."
-                            )
-                        if (
-                            proposal.fingerprint is not None
-                            and fingerprint_block(target) != proposal.fingerprint
-                        ):
-                            return _error(
-                                "The block changed since the proposal was made.",
-                                409,
-                            )
-                        before_snapshot = block_snapshot_of(document)
-                        if proposal.kind == "write":
-                            btype, bdata = write_payload(target, proposal.payload)
-                            replace_block(
-                                document,
-                                target.id,
-                                data=bdata,
-                                author="agent",
-                                block_type=btype,
-                            )
-                        elif proposal.kind == "change_type":
-                            btype = str(proposal.payload.get("type") or target.type)
-                            replace_block(
-                                document,
-                                target.id,
-                                data=convert_data(target.type, target.data, btype),
-                                author="agent",
-                                block_type=btype,
-                            )
-                        elif proposal.kind == "delete":
-                            delete_block(document, target.id)
-                        elif proposal.kind == "move":
-                            move_block(
-                                document,
-                                target.id,
-                                after_block_id=proposal.payload.get("after_block_id"),
-                            )
-                        else:
-                            raise ValueError(
-                                f"Unknown proposal kind '{proposal.kind}'."
-                            )
-                        block_id_result = target.id
-                        if block_snapshot_of(document) == before_snapshot:
-                            noop = True
+                def saved(document: BlockDocument, entry: dict) -> None:
+                    record_recovery(
+                        slug,
+                        proposal_id,
+                        list(entry["ops"]),
+                        document.meta.version,
+                    )
 
-                    if not noop:
-                        document.meta.version += 1
-                        document.meta.last_author = "agent"
-                        ops = diff_ops(before_snapshot, block_snapshot_of(document))
-                        entry = prepare_revision(document, author="agent", ops=ops)
-                        from wichy.tools.notes.blocks import (
-                            save_document as _save_document,
-                        )
+                def committed(document: BlockDocument, entry: dict) -> None:
+                    record_accepted_outcome(
+                        slug,
+                        proposal_id,
+                        applied_version=document.meta.version,
+                        applied_block_id=applied_block_id,
+                        ops=list(entry["ops"]),
+                        register_insert=proposal.kind == "insert",
+                    )
 
-                        _save_document(document)
-                        set_doc_version(slug, document.meta.version)
-                        append_entry(slug, entry)
-                        # An accepted proposal is an ordinary agent write, so the
-                        # browser is told about it exactly as a direct one: after
-                        # the write, from the same ops the revision records.
-                        for op in ops:
-                            queue_agent_change(
-                                document.meta.slug,
-                                {
-                                    **op,
-                                    "author": "agent",
-                                    "version": document.meta.version,
-                                },
-                            )
-
-                    # Removed, not flagged: a resolved entry would grow the file
-                    # without bound, and a re-accept must find nothing (404).
-                    del proposals[proposal_id]
-                    save_proposals(slug, proposals)
-                    new_version = document.meta.version
-                    resolved_list = _open_proposals(slug)
-                except InvalidSlugError as e:
-                    return _error(str(e), 400)
-                except DocumentNotFoundError:
-                    return _error(NOT_FOUND, 404)
-                except MarkdownDocumentError:
-                    return _error(MARKDOWN_WRITE_REFUSED, 409)
-                except StaleVersionError as e:
-                    return _error(str(e), 409)
-                except BlockNotFoundError as e:
-                    return _error(str(e), 409)
-                except BlockDataError as e:
-                    return _error(str(e), 400)
-                except (ValueError, AttributeError, TypeError) as e:
-                    # A stored proposal whose payload cannot be interpreted is
-                    # corrupt state, not a conflict: 400 tells the client not to
-                    # retry, which a 409 would invite.
-                    return _error(str(e), 400)
-                except OSError as e:
-                    return _error(f"Could not write the note: {e}", 500)
-        except ValueError as e:
-            return _error(str(e), 400)
-
-        return jsonify(
-            {
-                "proposals": resolved_list,
-                "version": new_version,
-                "applied": {
-                    "block_id": block_id_result,
-                    "noop": noop,
-                },
-            }
-        )
+                with locked_document(
+                    slug,
+                    expected_version=None,
+                    author="agent",
+                    on_saved=saved,
+                    on_committed=committed,
+                ) as locked:
+                    changed = mutate(locked, proposal)
+                    applied_block_id = changed.id
+                    committed_document = locked
+                accepted = load_proposals(slug)[proposal_id]
+                return success(committed_document, accepted, False)
+        except DocumentNotFoundError:
+            if resolve_format(slug) is not None:
+                return _error(
+                    "The note could not be committed; retry after review.", 500
+                )
+            return _error(NOT_FOUND, 404)
+        except MarkdownDocumentError:
+            return _error(MARKDOWN_WRITE_REFUSED, 409)
+        except ProposalStoreError as e:
+            return _error(f"The proposal store could not be written: {e}", 500)
+        except (BlockNotFoundError, BlockDataError, ValueError, TypeError) as e:
+            return _error(str(e), 409)
+        except OSError as e:
+            return _error(f"Could not write the note: {e}", 500)
 
     # -------------------------------------------------------------------------
     # Revisions

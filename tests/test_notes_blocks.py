@@ -757,6 +757,48 @@ class TestDocumentFiles:
         with pytest.raises(DocumentNotFoundError):
             rename_document_files("ghost", "new-ghost")
 
+    def test_document_files_includes_the_auxiliary_proposal_state(self, notes_dir):
+        create_document("Aux", [{"type": "paragraph", "data": {"text": "x"}}])
+        auxiliary = notes_dir / "aux.proposal-state.json"
+        auxiliary.write_text("{}", encoding="utf-8")
+
+        assert auxiliary in document_files("aux")
+
+    def test_delete_removes_the_auxiliary_proposal_state(self, notes_dir):
+        create_document("Aux", [{"type": "paragraph", "data": {"text": "x"}}])
+        (notes_dir / "aux.proposals.json").write_text("{}", encoding="utf-8")
+        (notes_dir / "aux.proposal-state.json").write_text("{}", encoding="utf-8")
+
+        delete_document_files("aux")
+
+        assert not (notes_dir / "aux.proposals.json").exists()
+        assert not (notes_dir / "aux.proposal-state.json").exists()
+        assert document_files("aux") == []
+
+    def test_rename_moves_the_auxiliary_proposal_state(self, notes_dir):
+        create_document("Alpha", [{"type": "paragraph", "data": {"text": "x"}}])
+        (notes_dir / "alpha.proposals.json").write_text("{}", encoding="utf-8")
+        (notes_dir / "alpha.proposal-state.json").write_text("{}", encoding="utf-8")
+
+        rename_document_files("alpha", "beta")
+
+        assert not (notes_dir / "alpha.proposal-state.json").exists()
+        assert (notes_dir / "beta.proposal-state.json").exists()
+        assert (notes_dir / "beta.proposals.json").exists()
+
+    def test_rename_is_refused_when_only_auxiliary_state_claims_the_target(
+        self, notes_dir
+    ):
+        create_document("Alpha", [{"type": "paragraph", "data": {"text": "a"}}])
+        (notes_dir / "beta.proposal-state.json").write_text("{}", encoding="utf-8")
+
+        with pytest.raises(ValueError):
+            rename_document_files("alpha", "beta")
+
+        # The refused rename left both sides exactly as they were.
+        assert (notes_dir / "alpha.json").exists()
+        assert (notes_dir / "beta.proposal-state.json").exists()
+
 
 # ---------------------------------------------------------------------------
 # Merge: server-side meta is preserved across an editor save
@@ -1906,3 +1948,35 @@ class TestABoolIsNotAVersionInTheLockEither:
         with pytest.raises(StaleVersionError):
             with locked_document(document.meta.slug, True, author="user"):
                 pass
+
+
+class TestProposalCommitHooks:
+    def test_saved_before_queue_committed_after(self, notes_dir):
+        from wichy.tools.notes.state import peek_agent_changes
+
+        document = create_document(
+            "Hooks", [{"id": "blk-a", "type": "paragraph", "data": {"text": "old"}}]
+        )
+        slug = document.meta.slug
+        block_ids = ["blk-a"]
+        observed = {}
+
+        def saved(document, entry):
+            observed["saved"] = (
+                load_document(slug).meta.version,
+                len(peek_agent_changes(slug)),
+            )
+
+        def committed(document, entry):
+            observed["committed"] = (
+                load_document(slug).meta.version,
+                len(peek_agent_changes(slug)),
+            )
+
+        with locked_document(
+            slug, None, author="agent", on_saved=saved, on_committed=committed
+        ) as document:
+            replace_block(
+                document, block_ids[0], data={"text": "changed"}, author="agent"
+            )
+        assert observed == {"saved": (2, 0), "committed": (2, 1)}

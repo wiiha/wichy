@@ -23,8 +23,10 @@ import os
 import threading
 
 import pytest
+from flask import Blueprint, Flask
 
 from wichy.config import settings
+from wichy.tools.notes import api
 from wichy.tools.notes.blocks import (
     StaleVersionError,
     create_document,
@@ -65,6 +67,8 @@ from wichy.tools.notes.revisions import (
 )
 from wichy.tools.notes.state import reset_state
 
+PREFIX = "/tools/notes"
+
 
 @pytest.fixture
 def notes_dir(tmp_path, monkeypatch):
@@ -75,6 +79,16 @@ def notes_dir(tmp_path, monkeypatch):
     reset_state()
     yield target
     reset_state()
+
+
+@pytest.fixture
+def client(notes_dir):
+    app = Flask(__name__)
+    bp = Blueprint("notes", __name__, url_prefix="/tools/notes")
+    api.register_routes(bp)
+    app.register_blueprint(bp)
+    with app.test_client() as client:
+        yield client
 
 
 @pytest.fixture
@@ -1801,3 +1815,45 @@ class TestReplayDoesNotInventGaps:
         assert state.has_gap is True
         assert state.complete is False
         assert "revision 3" in (state.reason or "")
+
+
+class TestAcceptedProposalRevision:
+    """An accepted proposal is one agent revision; a no-op adds none."""
+
+    def _note(self, client):
+        from wichy.tools.notes.agent_tools import _propose_or_none
+        from wichy.tools.notes.models import Proposal
+
+        document = create_document(
+            "Rev", [{"id": "blk-a", "type": "paragraph", "data": {"text": "a"}}]
+        )
+        slug = document.meta.slug
+        _propose_or_none(
+            slug,
+            Proposal(id="w", kind="write", block_id="blk-a", payload={"text": "b"}),
+        )
+        return slug
+
+    def test_one_accept_is_one_agent_revision(self, client):
+        slug = self._note(client)
+        before = len(all_entries(slug))
+        response = client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/w/accept", json={"version": 1}
+        )
+        assert response.status_code == 200, response.get_data(as_text=True)
+        after = all_entries(slug)
+        assert len(after) == before + 1
+        assert after[-1]["author"] == "agent"
+
+    def test_noop_replay_adds_no_revision(self, client):
+        slug = self._note(client)
+        client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/w/accept", json={"version": 1}
+        )
+        count = len(all_entries(slug))
+        response = client.post(
+            f"{PREFIX}/api/notes/{slug}/proposals/w/accept", json={"version": 2}
+        )
+        assert response.status_code == 200
+        assert response.get_json()["outcome"]["state"] == "accepted"
+        assert len(all_entries(slug)) == count

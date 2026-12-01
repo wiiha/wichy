@@ -347,6 +347,7 @@ proposal becomes an ordinary agent edit and is shown by the editor marks. #}
   role="dialog"
   aria-modal="true"
   aria-labelledby="proposal-title"
+  aria-describedby="proposal-help"
 >
   <div class="overlay-panel proposal-panel">
     <div class="proposal-header">
@@ -355,18 +356,38 @@ proposal becomes an ordinary agent edit and is shown by the editor marks. #}
         Close
       </button>
     </div>
+    {# Visible, note-aware explanation of what this sheet is and how it behaves.
+    Linked to the dialog's dynamic heading via aria-describedby so a screen
+    reader announces the rule ("nothing is applied until you accept") on open
+    without relying on the title alone. #}
+    <p id="proposal-help" class="proposal-help">
+      These are edits an agent proposed for
+      <strong id="proposal-help-note">this note</strong>. They are not part of the
+      document yet: each stays pending until you <em>Accept</em> it, and
+      <em>Reject</em> discards it. Nothing is applied until you accept.
+    </p>
     <p
       id="proposal-status"
       class="proposal-status"
+    ></p>
+    {# A dedicated live region for acceptance/rejection outcomes, kept separate
+    from the passive #proposal-status line so a count change and a result do not
+    overwrite each other in the same announcement channel. #}
+    <p
+      id="proposal-announcer"
+      class="visually-hidden"
       role="status"
       aria-live="polite"
+      aria-atomic="true"
     ></p>
     <ul
       id="proposal-list"
       class="proposal-list"
-      aria-label="Proposed changes"
+      aria-label="Proposed changes for the open note"
     ></ul>
-    <p id="proposal-empty" class="proposal-empty">No proposed changes.</p>
+    <p id="proposal-empty" class="proposal-empty">
+      No proposed changes for this note.
+    </p>
   </div>
 </div>
 {% endblock body %} {% block extra_js %}

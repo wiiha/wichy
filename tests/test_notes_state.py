@@ -21,6 +21,7 @@ from wichy.agent.core import (
     on_turn_ended,
     on_turn_started,
 )
+from wichy.config import settings
 from wichy.constants import ROLE_ASSISTANT
 from wichy.context.handler import context_from_file
 from wichy.llm_backend import Message
@@ -33,6 +34,7 @@ from wichy.tools.notes.state import (
     drain_agent_changes,
     get_doc_lock,
     get_doc_version,
+    has_state,
     is_agent_busy,
     forget_injected,
     note_injected,
@@ -498,6 +500,74 @@ class TestRename:
         rename_document("old", "new", version=7)
         assert was_injected("new", 7) is True
         assert was_injected("old", 7) is False
+
+
+# -------------------------------------------------------------------------
+# Proposal files claim their slug but are not in-memory state
+# -------------------------------------------------------------------------
+
+
+class TestProposalStateFiles:
+    @pytest.fixture
+    def notes_dir(self, tmp_path, monkeypatch):
+        target = tmp_path / "notes"
+        monkeypatch.setattr(settings, "notes_dir_name", str(target))
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def test_has_state_is_false_without_any_file(self, notes_dir):
+        assert has_state("quiet") is False
+
+    def test_has_state_does_not_create_the_notes_directory(self, tmp_path, monkeypatch):
+        target = tmp_path / "absent"
+        monkeypatch.setattr(settings, "notes_dir_name", str(target))
+
+        assert has_state("quiet") is False
+        assert not target.exists()
+
+    def test_has_state_does_not_import_wichy_tools(self, notes_dir, monkeypatch):
+        import builtins
+
+        imported = []
+        real_import = builtins.__import__
+
+        def guard(name, *args, **kwargs):
+            if name == "wichy.tools" or name.startswith("wichy.tools."):
+                imported.append(name)
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guard)
+        (notes_dir / "claimed.proposals.json").write_text("{}", encoding="utf-8")
+
+        assert has_state("claimed") is True
+        assert imported == []
+
+    def test_has_state_sees_the_auxiliary_proposal_state(self, notes_dir):
+        (notes_dir / "claimed.proposal-state.json").write_text("{}", encoding="utf-8")
+        assert has_state("claimed") is True
+
+    def test_has_state_sees_the_proposals_file_too(self, notes_dir):
+        (notes_dir / "claimed.proposals.json").write_text("{}", encoding="utf-8")
+        assert has_state("claimed") is True
+
+    def test_reset_state_keeps_both_persistent_proposal_files(self, notes_dir):
+        proposals = notes_dir / "kept.proposals.json"
+        auxiliary = notes_dir / "kept.proposal-state.json"
+        proposals.write_text("{}", encoding="utf-8")
+        auxiliary.write_text("{}", encoding="utf-8")
+        get_doc_lock("kept")
+
+        reset_state()
+
+        # Memory is cleared, but neither persistent proposal file is deleted.
+        assert get_doc_version("kept") == 0
+        assert proposals.exists()
+        assert auxiliary.exists()
+
+    def test_reset_state_leaves_has_state_true_for_persistent_files(self, notes_dir):
+        (notes_dir / "kept.proposal-state.json").write_text("{}", encoding="utf-8")
+        reset_state()
+        assert has_state("kept") is True
 
 
 # -------------------------------------------------------------------------

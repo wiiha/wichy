@@ -279,6 +279,11 @@ class BlockMeta(BaseModel):
     #: what lets the agent tell a block it has already edited from one the user
     #: wrote.
     touched_by: list[Author] = Field(default_factory=list)
+    #: Provenance for a block created by an accepted insert proposal. Server-side
+    #: only, like the rest of meta, so an editor save cannot forge or drop it.
+    insert_proposal_id: str | None = None
+    insert_anchor_id: str | None = None
+    insert_sequence: int | None = None
 
 
 class Block(BaseModel):
@@ -360,6 +365,76 @@ def is_valid_slug(slug: str) -> bool:
     return bool(_SLUG_RE.match(slug))
 
 
+#: The states in which a proposal is finished and will not be applied again.
+ProposalTerminalState = Literal["superseded", "accepted", "rejected", "dismissed"]
+
+#: Where a proposal is in its lifecycle. ``conflicted`` is derived at review
+#: time from the document and never stored, so it is not a member here.
+ProposalState = Literal["pending", "applying", ProposalTerminalState]
+
+#: The supersession scope a proposal belongs to. ``kind`` stays the operation
+#: ("change_type" included), while ``scope`` groups writes and type changes so
+#: they replace one another.
+ProposalScope = Literal["insert", "write", "delete", "move", "answer"]
+
+#: Why a stored proposal can no longer be accepted against the live document.
+ProposalConflictReason = Literal[
+    "target_changed",
+    "target_missing",
+    "anchor_missing",
+    "dependency_changed",
+    "version_stale",
+    "proposal_invalid",
+]
+
+
+class BlockSnapshot(BaseModel):
+    """One block as it stood when a proposal was made or is reviewed.
+
+    ``data`` stays a plain mapping so a snapshot of any block type -- including
+    one whose stored data no longer validates -- can be represented.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    block_id: str | None = None
+    type: str | None = None
+    data: dict[str, Any] | None = None
+    plain_text: str | None = None
+    position: int | None = None
+
+
+class ProposalReview(BaseModel):
+    """Frozen review material captured with a proposal.
+
+    ``before`` and ``after`` describe the changed content; ``target`` and
+    ``anchor`` describe the block it is keyed to; ``previous`` and ``next`` are
+    the neighboring excerpts shown for context.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    before: BlockSnapshot | None = None
+    after: BlockSnapshot | None = None
+    target: BlockSnapshot | None = None
+    anchor: BlockSnapshot | None = None
+    previous: BlockSnapshot | None = None
+    next: BlockSnapshot | None = None
+
+
+class ProposalOutcome(BaseModel):
+    """The recorded result of a proposal reaching a terminal state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: ProposalTerminalState
+    decided: str = Field(default_factory=now_iso)
+    reason: ProposalConflictReason | None = None
+    replacement_proposal_id: str | None = None
+    applied_version: int | None = None
+    applied_block_id: str | None = None
+
+
 class Proposal(BaseModel):
     """One agent edit awaiting the user's decision."""
 
@@ -375,4 +450,16 @@ class Proposal(BaseModel):
     base_version: int = 1
     author: Author = "agent"
     created: str = Field(default_factory=now_iso)
+    #: Compatibility mirror of the lifecycle; ``state`` is the authority. Kept in
+    #: step with the terminal states so existing callers reading it stay correct.
     resolved: bool = False
+    #: Monotonic per-note ordering. ``None`` marks a legacy entry awaiting its
+    #: one-time assignment.
+    sequence: int | None = None
+    state: ProposalState = "pending"
+    #: Optional so entries written before scopes existed still load.
+    scope: ProposalScope | None = None
+    anchor_fingerprint: str | None = None
+    target_type: str | None = None
+    review: ProposalReview | None = None
+    outcome: ProposalOutcome | None = None

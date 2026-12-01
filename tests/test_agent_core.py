@@ -9,6 +9,7 @@ from unittest.mock import ANY, Mock, patch, MagicMock
 from wichy.agent.core import AgentCore
 from wichy.constants import ROLE_TOOL
 from wichy.llm_backend import called_tool, function
+from wichy.tools.base import BaseTool, ParametersModel
 
 
 class ConcreteAgent(AgentCore):
@@ -203,6 +204,8 @@ class TestAgentCoreToolCall:
             _can_query_results=False,
             _tool_call_id="call-123",
             _agent_id="root",
+            _execution_context=agent.context,
+            _execution_agent_id="root",
         )
         assert result["role"] == ROLE_TOOL
         assert result["tool_call_id"] == "call-123"
@@ -233,6 +236,8 @@ class TestAgentCoreToolCall:
             _can_query_results=False,
             _tool_call_id="call-123",
             _agent_id="root",
+            _execution_context=agent.context,
+            _execution_agent_id="root",
         )
 
     def test_tool_call_does_not_inject_model_str_by_default(self):
@@ -257,6 +262,8 @@ class TestAgentCoreToolCall:
             _can_query_results=False,
             _tool_call_id="call-123",
             _agent_id="root",
+            _execution_context=agent.context,
+            _execution_agent_id="root",
         )
 
 
@@ -439,6 +446,8 @@ class TestMROSignatureCompatibility:
             "_can_query_results": False,
             "_tool_call_id": "call-123",
             "_agent_id": "root",
+            "_execution_context": agent.context,
+            "_execution_agent_id": "root",
         }
 
     def test_handle_tools_base_without_inject_model_str(self):
@@ -495,6 +504,8 @@ class TestMROSignatureCompatibility:
             "_can_query_results": False,
             "_tool_call_id": "call-456",
             "_agent_id": "root",
+            "_execution_context": agent.context,
+            "_execution_agent_id": "root",
         }
 
     def test_handle_tools_base_multiple_tool_calls(self):
@@ -576,6 +587,8 @@ class TestMROSignatureCompatibility:
                 "_can_query_results": False,
                 "_tool_call_id": "call-1",
                 "_agent_id": "root",
+                "_execution_context": agent.context,
+                "_execution_agent_id": "root",
             },
         )
         assert call_count[1] == (
@@ -586,6 +599,8 @@ class TestMROSignatureCompatibility:
                 "_can_query_results": False,
                 "_tool_call_id": "call-2",
                 "_agent_id": "root",
+                "_execution_context": agent.context,
+                "_execution_agent_id": "root",
             },
         )
 
@@ -670,6 +685,8 @@ class TestSubclassIntegration:
             _can_query_results=False,
             _tool_call_id="call-123",
             _agent_id="root",
+            _execution_context=agent.context,
+            _execution_agent_id="root",
         )
 
 
@@ -804,6 +821,8 @@ class TestTaskAgentInheritance:
             _can_query_results=False,
             _tool_call_id="call-2",
             _agent_id=ANY,
+            _execution_context=agent.context,
+            _execution_agent_id=ANY,
         )
 
 
@@ -876,3 +895,218 @@ class TestHandleToolsBaseReasoning:
         # First append is the assistant entry (before tool execution)
         call_args = agent.context.append.call_args_list[0][0][0]
         assert "reasoning" not in call_args
+
+
+# ---------------------------------------------------------------------------
+# Stage 6: generic hidden execution pipeline
+# ---------------------------------------------------------------------------
+
+
+class _RecordingParams(ParametersModel):
+    value: int = 0
+
+
+class _EchoExecutionTool(BaseTool):
+    name = "echo_execution"
+    description = "records the execution context it sees"
+    parameters_model = _RecordingParams
+    needs_verification_in_api = False
+
+    def execute(self, **kwargs):
+        from wichy.tools import kill_registry
+        from wichy.tools.notes.execution import get_execution_context
+
+        seen = get_execution_context()
+        self.seen_kwargs = dict(kwargs)
+        self.seen_context = seen.context if seen else "MISSING"
+        self.seen_agent_id = seen.agent_id if seen else "MISSING"
+        record = kill_registry.current_record()
+        self.record_arguments = dict(record.arguments) if record else {}
+        self.outer_context = get_execution_context()
+        self.inside_nested = None
+        if getattr(self, "nested_ok", False):
+            nested = _EchoExecutionTool()
+            nested.nested_ok = False
+            nested.validate_and_execute(value=2, **getattr(self, "nested_kwargs", {}))
+            self.inside_nested = nested
+            self.after_nested = get_execution_context()
+        if getattr(self, "raise_now", False):
+            raise RuntimeError("boom")
+        return "ok"
+
+
+class _EventAgent(ConcreteAgent):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def _emit_event(self, event_type, payload):
+        self.events.append((event_type, payload))
+
+
+def _make_call(name="echo_execution", args="{}", call_id="call-1"):
+    call = Mock()
+    call.function.name = name
+    call.function.arguments = args
+    call.id = call_id
+    return call
+
+
+@pytest.fixture
+def notes_execution():
+    import wichy.tools.notes.execution as execution
+
+    execution.unregister()
+    execution.register()
+    yield execution
+    execution.unregister()
+
+
+class TestHiddenExecutionPipeline:
+    """Hidden actual context reaches tools, never previews/kill/hooks."""
+
+    def test_actual_context_reaches_contextvar_and_not_preview_or_kill(
+        self, notes_execution
+    ):
+        from wichy.tools.notes.execution import get_execution_context
+
+        agent = _EventAgent()
+        actual_context = object()
+        agent.context = Mock()
+        agent.context.custom_suffix = ""
+        tool = _EchoExecutionTool()
+
+        result, _ = agent._tool_call([tool], _make_call())
+
+        assert result["content"] == "ok"
+        assert tool.seen_context is agent.context
+        # Hidden keys absent from execute kwargs, kill record, and preview.
+        for hidden in notes_execution.HIDDEN_EXECUTION_KWARGS:
+            assert hidden not in tool.seen_kwargs
+            assert hidden not in tool.record_arguments
+        started = [p for t, p in agent.events if t == "tool_call_started"][0]
+        for hidden in notes_execution.HIDDEN_EXECUTION_KWARGS:
+            assert hidden not in started["args_preview"]
+        assert all(
+            not (isinstance(v, type(actual_context))) or v is not actual_context
+            for v in started["args_preview"].values()
+        )
+        # Context is reset after the call.
+        assert get_execution_context() is None
+
+    def test_first_call_uses_notes_registration(self, notes_execution):
+        from wichy.tools.notes import agent_tools
+        from wichy.tools.base import build_execution_kwargs
+
+        actual_context = object()
+        hidden = build_execution_kwargs(actual_context, "root")
+        assert hidden[notes_execution.HIDDEN_CONTEXT_KWARG] is actual_context
+        assert agent_tools._register_notes_execution is notes_execution.register
+
+        agent = _EventAgent()
+        agent.context = actual_context
+        tool = _EchoExecutionTool()
+        result, _ = agent._tool_call([tool], _make_call())
+        assert result["content"] == "ok"
+        assert tool.seen_context is actual_context
+
+    def test_early_register_kill_resets_execution_context(
+        self, notes_execution, monkeypatch
+    ):
+        from wichy.tools import kill_registry
+        from wichy.tools.notes.execution import get_execution_context
+
+        agent = _EventAgent()
+        agent.context = Mock()
+        agent.context.custom_suffix = ""
+
+        def deny(*args, **kwargs):
+            raise kill_registry.ToolKilledError("stop")
+
+        monkeypatch.setattr(kill_registry, "register", deny)
+        result, _ = agent._tool_call(
+            [_EchoExecutionTool()], _make_call(call_id="call-early-kill")
+        )
+        assert isinstance(result["content"], str)
+        assert get_execution_context() is None
+
+    def test_root_and_task_agent_ids_distinct(self, notes_execution):
+        root = _EventAgent()
+        root.context = Mock()
+        root.context.custom_suffix = ""
+        root_tool = _EchoExecutionTool()
+        root._tool_call([root_tool], _make_call(call_id="call-root"))
+        assert root_tool.seen_agent_id == "root"
+
+        task = _EventAgent()
+        task.context = Mock()
+        task.context.custom_suffix = "worker-abc123"
+        task_tool = _EchoExecutionTool()
+        task._tool_call([task_tool], _make_call(call_id="call-task"))
+        assert task_tool.seen_agent_id == "worker-abc123"
+        assert task_tool.seen_agent_id != root_tool.seen_agent_id
+
+    def test_nested_calls_restore_outer_and_exception_resets(self, notes_execution):
+        from wichy.tools.notes.execution import get_execution_context
+
+        agent = _EventAgent()
+        agent.context = Mock()
+        agent.context.custom_suffix = ""
+
+        outer = _EchoExecutionTool()
+        outer.nested_ok = True
+        agent._tool_call([outer], _make_call(call_id="call-nested"))
+        nested = outer.inside_nested
+        # A nested direct call adds no hidden kwargs and inherits the outer call.
+        assert nested.seen_context is agent.context
+        # Outer context restored after the nested call.
+        assert outer.after_nested.context is agent.context
+        assert get_execution_context() is None
+
+        boom = _EchoExecutionTool()
+        boom.raise_now = True
+        agent._tool_call([boom], _make_call(call_id="call-boom"))
+        assert get_execution_context() is None
+
+    def test_nested_hidden_context_restores_outer_context(self, notes_execution):
+        agent = _EventAgent()
+        outer_context = Mock()
+        outer_context.custom_suffix = ""
+        inner_context = Mock()
+        agent.context = outer_context
+
+        outer = _EchoExecutionTool()
+        outer.nested_ok = True
+        outer.nested_kwargs = notes_execution.execution_kwargs(
+            inner_context, "inner-task"
+        )
+        result, _ = agent._tool_call([outer], _make_call(call_id="call-override"))
+        assert result["content"] == "ok"
+        assert outer.inside_nested.seen_context is inner_context
+        assert outer.inside_nested.seen_agent_id == "inner-task"
+        assert outer.after_nested.context is outer_context
+        assert outer.after_nested.agent_id == "root"
+        assert notes_execution.get_execution_context() is None
+
+    def test_parallel_tool_calls_keep_context_isolated(self, notes_execution):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from wichy.tools.notes.execution import get_execution_context
+
+        agents = []
+        for i in range(2):
+            a = _EventAgent()
+            a.context = Mock()
+            a.context.name = f"ctx-{i}"
+            a.context.custom_suffix = ""
+            agents.append(a)
+
+        def run(i):
+            tool = _EchoExecutionTool()
+            agents[i]._tool_call([tool], _make_call(call_id=f"call-{i}"))
+            return tool.seen_context.name
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            seen = list(pool.map(run, range(2)))
+        assert seen == ["ctx-0", "ctx-1"]
+        assert get_execution_context() is None
