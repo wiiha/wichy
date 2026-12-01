@@ -36,6 +36,10 @@ class SettingsNamespace:
     def __contains__(self, name: str) -> bool:
         return name in self._data
 
+    @property
+    def data(self) -> dict[str, Any]:
+        return dict(self._data)
+
     def __bool__(self) -> bool:
         return bool(self._data)
 
@@ -78,14 +82,15 @@ def _load_yaml_file(path: Path) -> dict[str, Any]:
     return raw
 
 
-def load_yaml_settings(
+def load_yaml_settings_raw(
     home_path: Path,
     project_path: Path,
-) -> dict[str, SettingsNamespace]:
-    """Load and merge YAML settings.
+) -> dict[str, dict[str, Any]]:
+    """Load and merge YAML settings as raw dicts.
 
     ``project_path`` values override ``home_path`` values at the namespace key
-    level.
+    level. Raises before returning anything on invalid input, so callers may
+    treat a returned dict as complete.
     """
     home = _load_yaml_file(home_path)
     project = _load_yaml_file(project_path)
@@ -93,5 +98,18 @@ def load_yaml_settings(
     merged: dict[str, Any] = {}
     for namespace in {*home, *project}:
         merged[namespace] = {**home.get(namespace, {}), **project.get(namespace, {})}
+    return merged
 
-    return {name: SettingsNamespace(data) for name, data in merged.items()}
+
+def load_yaml_settings(
+    home_path: Path,
+    project_path: Path,
+) -> dict[str, SettingsNamespace]:
+    """Load and merge YAML settings as read-only namespaces."""
+    return namespaces_from_raw(load_yaml_settings_raw(home_path, project_path))
+
+
+def namespaces_from_raw(
+    raw: dict[str, dict[str, Any]],
+) -> dict[str, SettingsNamespace]:
+    return {name: SettingsNamespace(data) for name, data in raw.items()}

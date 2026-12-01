@@ -7,7 +7,12 @@ from unittest.mock import patch
 import pytest
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
+from wichy.config._yaml_settings import namespaces_from_raw
+from wichy.config.settings import settings
+from wichy.console import user_console
+from wichy.console.user import ServerConsole
 from wichy.hooks import (
     clear_hooks,
     HookResult,
@@ -29,6 +34,16 @@ def clean_registry():
     clear_hooks()
     yield
     clear_hooks()
+
+
+@pytest.fixture(autouse=True)
+def restore_settings_state():
+    """Restore the global settings singleton after each test."""
+    namespaces = settings._yaml_namespaces
+    home = settings.wichy_home
+    yield
+    settings._yaml_namespaces = namespaces
+    settings.wichy_home = home
 
 
 def _table_to_text(table: Table) -> str:
@@ -96,6 +111,20 @@ def _stub_agent(
         current_prompt_tokens=tokens,
         auto_compact_threshold=threshold,
     )
+
+
+def _seed_and_patch(
+    monkeypatch, tmp_path, namespaces: dict, home_yaml: str | None = None
+) -> None:
+    """Point settings at tmp dirs and seed the namespace baseline."""
+    (tmp_path / ".wichy").mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    if home_yaml is not None:
+        (home / "settings.yaml").write_text(home_yaml, encoding="utf-8")
+    monkeypatch.setattr(settings, "wichy_home", home)
+    monkeypatch.setattr(settings, "_yaml_namespaces", namespaces_from_raw(namespaces))
+    monkeypatch.chdir(tmp_path)
 
 
 class TestStatusCommand:
@@ -626,3 +655,186 @@ class TestLiveCompletion:
         from wichy.slash_commands import slash_completer
 
         assert isinstance(slash_completer, DynamicCompleter)
+
+
+class TestReloadCommand:
+    """The builtin /reload re-reads settings.yaml namespaces."""
+
+    def test_reload_success_reports_namespaces(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "agent:\n  k: v\nbackends:\n  b: url\n", encoding="utf-8"
+        )
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert isinstance(result, str)
+        assert "[Reload] settings.yaml re-read" in result
+        assert "added: agent, backends" in result
+        assert "agent" in settings._yaml_namespaces
+        assert "backends" in settings._yaml_namespaces
+
+    def test_reload_reports_changed_keys(self, monkeypatch, tmp_path):
+        _seed_and_patch(
+            monkeypatch, tmp_path, {"agent": {"k": "old"}, "backends": {"b": "url"}}
+        )
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "agent:\n  k: new\nbackends:\n  b: url\n", encoding="utf-8"
+        )
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "changed: agent" in result
+        assert "unchanged: backends" in result
+        assert "added" not in result
+
+    def test_reload_reports_added_and_removed(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"old": {"x": 1}})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "new:\n  y: 2\n", encoding="utf-8"
+        )
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "removed: old" in result
+        assert "added: new" in result
+
+    def test_reload_invalid_yaml_preserves_old_state(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"agent": {"k": 1}})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "foo: [unclosed", encoding="utf-8"
+        )
+        before = settings._yaml_namespaces
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert result.startswith("[red]")
+        assert "Reload failed" in result
+        assert settings._yaml_namespaces is before
+
+    def test_reload_non_mapping_top_level(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"agent": {}})
+        (tmp_path / ".wichy" / "settings.yaml").write_text("foo: bar", encoding="utf-8")
+        before = settings._yaml_namespaces
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "[red]" in result
+        assert "must be a namespace" in result
+        assert settings._yaml_namespaces is before
+
+    def test_reload_bad_encoding(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"agent": {"k": 1}})
+        (tmp_path / ".wichy" / "settings.yaml").write_bytes(b"agent:\n  k: \xff\xfe\n")
+        before = settings._yaml_namespaces
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "[red]" in result
+        assert "Reload failed" in result
+        assert settings._yaml_namespaces is before
+
+    def test_reload_unreadable_file(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"agent": {"k": 1}})
+
+        def raise_permission_error(path):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(
+            "wichy.config._yaml_settings._load_yaml_file", raise_permission_error
+        )
+        before = settings._yaml_namespaces
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "[red]" in result
+        assert "Reload failed" in result
+        assert settings._yaml_namespaces is before
+
+    def test_reload_pre_hook_deny_leaves_settings(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"agent": {"k": 1}})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "agent:\n  k: 2\n", encoding="utf-8"
+        )
+
+        @pre_slash_command("/reload")
+        def guard(ctx) -> HookResult:
+            return HookResult.deny("reload disabled")
+
+        before = settings._yaml_namespaces
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "Blocked by hook guard" in result
+        assert "reload disabled" in result
+        assert settings._yaml_namespaces is before
+
+    def test_reload_escapes_markup_in_namespace_names(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "x[/red]y:\n  v: 1\n", encoding="utf-8"
+        )
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        # rich.markup.escape backslash-escapes the opening bracket only.
+        assert "x\\[/red]y" in result
+        # The escaped form renders as the literal namespace name (no tag).
+        assert "x[/red]y" in Text.from_markup(result).plain
+        assert "x[/red]y" in settings._yaml_namespaces
+
+    def test_reload_no_files_removes_namespaces(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {"agent": {"k": 1}})
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert (
+            result == "[yellow]no settings.yaml found; all namespaces removed[/yellow]"
+        )
+        assert settings._yaml_namespaces == {}
+
+    def test_reload_no_files_nothing_to_remove(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {})
+        checker = SlashCommandChecker(root_agent=None)
+        result = checker.check_command("/reload")
+        assert "nothing to remove" in result
+
+    def test_reload_casing_and_args(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "agent: {}\n", encoding="utf-8"
+        )
+        checker = SlashCommandChecker(root_agent=None)
+        upper = checker.check_command("/RELOAD")
+        with_args = checker.check_command("/reload foo bar")
+        assert isinstance(upper, str)
+        assert isinstance(with_args, str)
+        assert "[Reload] settings.yaml re-read" in upper
+        assert "[Reload] settings.yaml re-read" in with_args
+        assert set(settings._yaml_namespaces) == {"agent"}
+        assert "unchanged: agent" in with_args
+
+    def test_reload_registered_everywhere(self):
+        checker = SlashCommandChecker(root_agent=None)
+        assert "/reload" in checker.completion_dict()
+        assert "/reload" in [c["name"] for c in checker.list_commands()]
+        text = _table_to_text(checker.check_command("/help"))
+        assert "/reload" in text
+        assert "Re-read settings.yaml namespaces (does not reload hooks or MCP)" in text
+        assert (
+            "Re-read settings.yaml namespaces (does not reload hooks or MCP)"
+            in checker.check_command("/help /reload")
+        )
+
+    def test_reload_shadow_warning_and_builtin_wins(self, monkeypatch, tmp_path):
+        _seed_and_patch(monkeypatch, tmp_path, {})
+        (tmp_path / ".wichy" / "settings.yaml").write_text(
+            "agent: {}\n", encoding="utf-8"
+        )
+
+        @slash_command("/reload")
+        def hook_reload(ctx) -> HookResult:
+            return HookResult.modify_output("hook reload")
+
+        prior = user_console._impl
+        try:
+            user_console.set_impl(ServerConsole())
+            checker = SlashCommandChecker(root_agent=_stub_agent())
+            messages = "\n".join(user_console.get_messages())
+            assert "hook command /reload is shadowed" in messages
+            assert "[Reload]" in checker.check_command("/reload")
+            user_console.set_impl(ServerConsole())
+            SlashCommandChecker(root_agent=None)
+            assert user_console.get_messages() == []
+        finally:
+            user_console.set_impl(prior)

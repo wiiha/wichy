@@ -9,6 +9,7 @@ from wichy.config._yaml_settings import (
     SettingsNamespace,
     _load_yaml_file,
     load_yaml_settings,
+    load_yaml_settings_raw,
 )
 
 
@@ -145,3 +146,34 @@ def test_non_dict_top_level_raises(make_settings: Any) -> None:
         ValueError, match="must contain a YAML mapping at the top level"
     ):
         load_yaml_settings(home, project)
+
+
+def test_bad_encoding_file_raises(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    home_file = home / "settings.yaml"
+    project_file = tmp_path / ".wichy" / "settings.yaml"
+    project_file.parent.mkdir()
+    home_file.write_text("", encoding="utf-8")
+    project_file.write_bytes(b"agent:\n  k: \xff\xfe\n")
+    with pytest.raises(ValueError):
+        load_yaml_settings(home_file, project_file)
+
+
+def test_load_yaml_settings_raw_returns_raw_dicts(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    home_file = home / "settings.yaml"
+    project_file = tmp_path / ".wichy" / "settings.yaml"
+    project_file.parent.mkdir()
+    home_file.write_text(
+        "agent:\n  max_turns: 10\nserver:\n  port: 7891\n", encoding="utf-8"
+    )
+    project_file.write_text("agent:\n  max_turns: 50\n", encoding="utf-8")
+    raw = load_yaml_settings_raw(home_file, project_file)
+    assert isinstance(raw, dict)
+    for value in raw.values():
+        assert isinstance(value, dict)
+        assert not isinstance(value, SettingsNamespace)
+    assert raw["agent"]["max_turns"] == 50
+    assert raw["server"]["port"] == 7891

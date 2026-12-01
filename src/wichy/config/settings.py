@@ -284,9 +284,10 @@ class Settings(BaseSettings):
 
         Raises ``AttributeError`` if the namespace is not defined.
         """
-        if name not in self._yaml_namespaces:
+        namespaces = self._yaml_namespaces
+        if name not in namespaces:
             raise AttributeError(name)
-        return self._yaml_namespaces[name]
+        return namespaces[name]
 
 
 # Global singleton instance

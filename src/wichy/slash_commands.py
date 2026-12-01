@@ -1,10 +1,19 @@
 from collections.abc import Callable
-from typing import TypeAlias
+from pathlib import Path
+from typing import Any, TypeAlias
 
 from prompt_toolkit.completion import DynamicCompleter, NestedCompleter
+from rich.markup import escape
 from rich.table import Table
 
+from wichy.config._yaml_settings import (
+    SettingsNamespace,
+    load_yaml_settings_raw,
+    namespaces_from_raw,
+)
 from wichy.config.backend_resolver import resolve_config_backend
+from wichy.config.settings import settings
+from wichy.console import user_console
 from wichy.helpers.console import console
 from wichy.hooks.executor import HookExecutor
 from wichy.hooks.loader import hook_loader
@@ -27,6 +36,12 @@ CommandHandler: TypeAlias = Callable[[str], str | None | Table]
 class SlashCommandChecker:
     def __init__(self, root_agent):
         self.root_agent = root_agent
+        if root_agent is not None and "/reload" in get_slash_commands(
+            HookType.SLASH_COMMAND
+        ):
+            user_console.print(
+                "[yellow]hook command /reload is shadowed by the builtin /reload[/yellow]"
+            )
 
         def handle_exit(_line: str) -> str | None:
             raise EOFError
@@ -225,6 +240,50 @@ class SlashCommandChecker:
             self.root_agent.model_str = new_model
             return f"[green]Model changed:[/green] {old_model} → {new_model}"
 
+        def _diff_namespaces(
+            old: dict[str, dict[str, Any]],
+            new: dict[str, dict[str, Any]],
+        ) -> tuple[list[str], list[str], list[str], list[str]]:
+            added = sorted(set(new) - set(old))
+            removed = sorted(set(old) - set(new))
+            changed = sorted(
+                name for name in set(old) & set(new) if old[name] != new[name]
+            )
+            unchanged = sorted(set(old) & set(new) - set(changed))
+            return added, removed, changed, unchanged
+
+        def _raw_from_namespaces(
+            namespaces: dict[str, SettingsNamespace],
+        ) -> dict[str, dict[str, Any]]:
+            return {name: ns.data for name, ns in namespaces.items()}
+
+        def handle_reload(_line: str) -> str:
+            try:
+                raw = load_yaml_settings_raw(
+                    settings.wichy_home / "settings.yaml",
+                    Path(".wichy/settings.yaml"),
+                )
+            except (ValueError, OSError) as e:
+                return f"[red]Reload failed, keeping previous settings: {escape(str(e))}[/red]"
+            old_raw = _raw_from_namespaces(settings._yaml_namespaces)
+            settings._yaml_namespaces = namespaces_from_raw(raw)
+            if not raw:
+                if old_raw:
+                    return "[yellow]no settings.yaml found; all namespaces removed[/yellow]"
+                return "[yellow]no settings.yaml found; nothing to remove[/yellow]"
+            added, removed, changed, unchanged = _diff_namespaces(old_raw, raw)
+            parts = ["[Reload] settings.yaml re-read"]
+            if added:
+                parts.append(f"added: {escape(', '.join(added))}")
+            if removed:
+                parts.append(f"removed: {escape(', '.join(removed))}")
+            if changed:
+                parts.append(f"changed: {escape(', '.join(changed))}")
+            if unchanged:
+                parts.append(f"unchanged: {escape(', '.join(unchanged))}")
+            msg = "\n".join(parts)
+            return f"[green]{msg}[/green]"
+
         self._handlers: dict[str, CommandHandler] = {
             "/exit": handle_exit,
             "/logging": handle_logging,
@@ -236,6 +295,7 @@ class SlashCommandChecker:
             "/help": handle_help,
             "/name": handle_name,
             "/model": handle_model,
+            "/reload": handle_reload,
         }
 
         self._descriptions: dict[str, str] = {
@@ -249,6 +309,7 @@ class SlashCommandChecker:
             "/help": "Show this help message",
             "/name": "Set or show the agent display name",
             "/model": "Swap the LLM model mid-session (format: <backend>/<model>)",
+            "/reload": "Re-read settings.yaml namespaces (does not reload hooks or MCP)",
         }
 
         self._builtin_completions: dict = {
@@ -264,6 +325,7 @@ class SlashCommandChecker:
             "/hooks": None,
             "/help": None,
             "/name": None,
+            "/reload": None,
             "/model": {
                 "ollama": None,
                 "llama_cpp": None,
