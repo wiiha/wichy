@@ -4,6 +4,7 @@ Insert Lines Tool for wichy - inserts content into files at specific line offset
 Simplified alternative to patch tool that inserts content at line numbers. Useful for avoiding full file rewrites when adding content to large files.
 """
 
+import difflib
 import os
 
 from typing import Any
@@ -76,6 +77,7 @@ class InsertLinesTool(BaseTool):
                     lines = f.readlines()
             except Exception as e:
                 return format_error_with_context(file_path, f"Failed to read file: {e}")
+            original_content = "".join(lines)
 
             # Determine insertion point
             if offset <= 0:
@@ -98,12 +100,21 @@ class InsertLinesTool(BaseTool):
                 # Insert after specified line
                 lines.insert(offset, content)
 
+            new_content = "".join(lines)
+            diff = difflib.unified_diff(
+                original_content.splitlines(keepends=True),
+                new_content.splitlines(keepends=True),
+                fromfile="old",
+                tofile="new",
+            )
+            txt_diff = "".join(diff)
+
             # Write back to file
             try:
-                atomic_write(file_path, "".join(lines), encoding)
+                atomic_write(file_path, new_content, encoding)
             except Exception as e:
                 return format_error_with_context(
                     file_path, f"Failed to write file: {e}"
                 )
 
-        return f"Inserted content after line {offset} in {file_path}"
+        return f"Inserted content after line {offset} in {file_path}\n\n{txt_diff}"

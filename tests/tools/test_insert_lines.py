@@ -253,3 +253,26 @@ def test_insert_with_different_encoding(insert_lines_tool, temp_workspace):
 
     expected = "line 1\ninserted\nline 2\nline 3\n"
     assert content == expected
+
+
+def test_result_includes_unified_diff(insert_lines_tool, temp_workspace):
+    test_file = os.path.join(temp_workspace, "test.txt")
+    result = insert_lines_tool.validate_and_execute(
+        file_path=test_file, offset=1, content="inserted line\n"
+    )
+    assert "Inserted content after line 1" in result
+    assert "--- old" in result
+    assert "+++ new" in result
+    assert "+inserted line\n" in result
+    with open(test_file, "r") as f:
+        content = f.read()
+    assert content == "line 1\ninserted line\nline 2\nline 3\n"
+
+
+def test_result_diff_for_insert_at_beginning(insert_lines_tool, temp_workspace):
+    test_file = os.path.join(temp_workspace, "test.txt")
+    result = insert_lines_tool.validate_and_execute(
+        file_path=test_file, offset=0, content="top\n"
+    )
+    assert "Inserted content after line 0" in result
+    assert "+top\n" in result
