@@ -16,6 +16,25 @@ def _positive_int(value: str) -> int:
     return ival
 
 
+def _positive_int_for(flag_name: str):
+    """Argparse type: must be an integer >= 1, naming the flag in errors."""
+
+    def parse(value: str) -> int:
+        try:
+            ival = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"'{value}' is not an integer; {flag_name} must be >= 1"
+            ) from None
+        if ival < 1:
+            raise argparse.ArgumentTypeError(
+                f"'{value}' is not a positive integer; {flag_name} must be >= 1"
+            )
+        return ival
+
+    return parse
+
+
 @dataclass
 class CliConfig:
     """Typed configuration from CLI arguments."""
@@ -39,6 +58,8 @@ class CliConfig:
     max_backend_connections: Optional[int] = None
     prompt: Optional[str] = None
     auto_compact_threshold: Optional[int] = None
+    compaction_strategy: Optional[str] = None
+    compaction_keep_tail_items: Optional[int] = None
     server_port: Optional[int] = None
     # Subcommands
     command: Optional[str] = None
@@ -175,6 +196,18 @@ class CliParser:
             type=int,
             dest="auto_compact_threshold",
             help="Auto-compact context when it exceeds this number of tokens",
+        )
+        self.parser.add_argument(
+            "--compaction-strategy",
+            choices=["summary_only", "keep_tail"],
+            default=None,
+            help="Context compaction strategy: summary_only (default) or keep_tail (preserve recent messages, summarize the prefix)",
+        )
+        self.parser.add_argument(
+            "--compaction-keep-tail-items",
+            type=_positive_int_for("--compaction-keep-tail-items"),
+            default=None,
+            help="Number of recent context entries kept under the keep_tail compaction strategy (>= 1)",
         )
         self.parser.add_argument(
             "--seq-exec",
@@ -388,6 +421,10 @@ class CliParser:
             user_first=parsed.first,
             prompt=getattr(parsed, "prompt", None),
             auto_compact_threshold=getattr(parsed, "auto_compact_threshold", None),
+            compaction_strategy=getattr(parsed, "compaction_strategy", None),
+            compaction_keep_tail_items=getattr(
+                parsed, "compaction_keep_tail_items", None
+            ),
             seq_exec=parsed.seq_exec,
             max_backend_connections=getattr(parsed, "max_backend_connections", None),
             install_command=getattr(parsed, "install_command", None),

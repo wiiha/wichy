@@ -292,3 +292,12 @@ class Settings(BaseSettings):
 
 # Global singleton instance
 settings = Settings()
+
+
+def resolved_compaction_settings() -> Optional[dict[str, Any]]:
+    """Return the compaction YAML namespace as a dict, or None when unset."""
+    try:
+        ns = settings.compaction
+    except AttributeError:
+        return None
+    return dict(ns.data)

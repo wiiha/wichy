@@ -1,5 +1,7 @@
 """Tests for the CliParser class."""
 
+import pytest
+
 from wichy.cli_parser import CliParser
 
 
@@ -148,3 +150,26 @@ class TestCliParser:
         parser.print_usage()
         captured = capsys.readouterr()
         assert "usage:" in captured.out or "usage:" in captured.err
+
+    def test_cli_strategy_flag_parsed(self):
+        """Test parsing --compaction-strategy."""
+        parser = CliParser()
+        config = parser.parse(["--compaction-strategy", "keep_tail"])
+        assert config.compaction_strategy == "keep_tail"
+
+    def test_cli_rejects_unknown_strategy(self, capsys):
+        """Test an unknown strategy exits with code 2."""
+        parser = CliParser()
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse(["--compaction-strategy", "bogus"])
+        assert exc_info.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err
+
+    def test_cli_rejects_nonpositive_items(self, capsys):
+        """Test non-positive and non-integer item counts exit with code 2."""
+        parser = CliParser()
+        for value in ("0", "-3", "abc"):
+            with pytest.raises(SystemExit) as exc_info:
+                parser.parse(["--compaction-keep-tail-items", value])
+            assert exc_info.value.code == 2
+            assert "--compaction-keep-tail-items" in capsys.readouterr().err

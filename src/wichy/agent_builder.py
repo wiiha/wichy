@@ -5,6 +5,7 @@ from typing import Dict, Optional
 from wichy.console import user_console
 
 from wichy.cli_parser import CliConfig
+from wichy.config.settings import resolved_compaction_settings
 from wichy.constants import ROLE_SYSTEM
 from wichy.context.handler import context_from_file
 from wichy.helpers.environment_info import environment_information
@@ -41,6 +42,12 @@ class SystemPromptEmptyError(AgentBuilderError):
 
 class ContextLoadError(AgentBuilderError):
     """Raised when context file cannot be loaded."""
+
+    pass
+
+
+class CompactionConfigError(AgentBuilderError):
+    """Raised when compaction settings are invalid."""
 
     pass
 
@@ -115,6 +122,10 @@ class AgentBuilder:
             # If we load a previous context, then agent dont go first.
             agent_goes_first = False
 
+        compaction_strategy, compaction_keep_tail_items = (
+            self._resolve_compaction_settings()
+        )
+
         # 4. Create RootAgent instance
         root_agent = RootAgent(
             model_str=model_str,
@@ -125,6 +136,8 @@ class AgentBuilder:
             skills=self.skills,
             agent_has_first_initiative=agent_goes_first,
             auto_compact_threshold=self.cli_config.auto_compact_threshold,
+            compaction_strategy=compaction_strategy,
+            compaction_keep_tail_items=compaction_keep_tail_items,
         )
 
         # 5. Add system prompt if fresh conversation (no context provided)
@@ -132,6 +145,31 @@ class AgentBuilder:
             self._add_system_prompt(root_agent, selected_root_agent)
 
         return root_agent
+
+    def _resolve_compaction_settings(self) -> tuple[str, int]:
+        """Resolve compaction strategy and keep-tail count, validating them."""
+        yaml = resolved_compaction_settings()
+        settings_strategy = yaml.get("strategy") if yaml else None
+        settings_items = yaml.get("keep_tail_items") if yaml else None
+        strategy = (
+            self.cli_config.compaction_strategy
+            if self.cli_config.compaction_strategy is not None
+            else (
+                settings_strategy if settings_strategy is not None else "summary_only"
+            )
+        )
+        if strategy not in ("summary_only", "keep_tail"):
+            raise CompactionConfigError(f"unknown compaction strategy: {strategy!r}")
+        items = (
+            self.cli_config.compaction_keep_tail_items
+            if self.cli_config.compaction_keep_tail_items is not None
+            else (settings_items if settings_items is not None else 10)
+        )
+        if type(items) is not int or items < 1:
+            raise CompactionConfigError(
+                "compaction_keep_tail_items must be an integer >= 1"
+            )
+        return strategy, items
 
     def _select_root_agent(self) -> ParsedRootAgentDesc:
         """Select the root agent based on CLI config."""

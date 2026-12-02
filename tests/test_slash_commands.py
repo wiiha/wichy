@@ -102,6 +102,8 @@ def _stub_agent(
     messages: int = 3,
     tokens: int = 0,
     threshold: int | None = None,
+    compaction_strategy: str = "summary_only",
+    compaction_keep_tail_items: int = 10,
 ):
     """Build a stub root agent covering every field handle_status reads."""
     return SimpleNamespace(
@@ -110,6 +112,8 @@ def _stub_agent(
         context=SimpleNamespace(context=[f"m{i}" for i in range(messages)]),
         current_prompt_tokens=tokens,
         auto_compact_threshold=threshold,
+        compaction_strategy=compaction_strategy,
+        compaction_keep_tail_items=compaction_keep_tail_items,
     )
 
 

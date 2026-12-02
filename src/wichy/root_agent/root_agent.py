@@ -20,10 +20,27 @@ from wichy.llm_backend import (
     call,
     called_tool,
 )
+from wichy.root_agent.compaction import (
+    COMPACTION_SUMMARY_MARKER,
+    copy_entry,
+    select_keep_tail_tail,
+)
 from wichy.tools import get_tool_definitions
 from wichy.tools.base import BaseTool
 
 _DEFAULT_WATCH_INTERVAL = 2.0
+
+
+def _text_len(content: Any) -> int:
+    if content is None:
+        return 0
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(
+            _text_len(p.get("text") if isinstance(p, dict) else p) for p in content
+        )
+    return len(str(content))
 
 
 class ContextResetStrategies(str, Enum):
@@ -42,6 +59,8 @@ class RootAgent(AgentCore):
         skills=None,
         agent_has_first_initiative: bool = True,
         auto_compact_threshold: Optional[int] = None,
+        compaction_strategy: str = "summary_only",
+        compaction_keep_tail_items: int = 10,
         print_info_lines: bool = True,
     ):
         super().__init__()
@@ -89,6 +108,8 @@ class RootAgent(AgentCore):
 
         self.agent_has_first_initiative = agent_has_first_initiative
         self.auto_compact_threshold = auto_compact_threshold
+        self.compaction_strategy: str = compaction_strategy
+        self.compaction_keep_tail_items: int = compaction_keep_tail_items
         self.current_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
@@ -209,7 +230,9 @@ class RootAgent(AgentCore):
             and self.current_prompt_tokens >= self.auto_compact_threshold
         )
 
-    def _auto_compact_context(self):
+    def _auto_compact_context(
+        self, in_flight_reply: Optional[Dict[str, Any]] = None
+    ) -> None:
         """
         Auto-compact context when token threshold is exceeded.
         """
@@ -228,7 +251,9 @@ class RootAgent(AgentCore):
         )
 
         self.compact_context(
-            guideline_from_user_on_what_to_keep=msg, is_auto_compact=True
+            guideline_from_user_on_what_to_keep=msg,
+            is_auto_compact=True,
+            in_flight_reply=in_flight_reply,
         )
 
     def process(self, line: str) -> str | None:
@@ -384,7 +409,7 @@ class RootAgent(AgentCore):
         # Final token update after processing complete
         self._update_token_counts(response.usage)
         if self.check_token_threshold():
-            self._auto_compact_context()
+            self._auto_compact_context(in_flight_reply=entry)
             # in the case we auto compacted,
             # I still want the last response
             # from the model to be part of
@@ -420,10 +445,24 @@ class RootAgent(AgentCore):
             if response.message.reasoning:
                 reasoning_kw["reasoning"] = response.message.reasoning
             try:
-                self.context.update_message(
-                    len(self.context) - 1,
-                    {"role": ROLE_ASSISTANT, "content": final_content, **reasoning_kw},
-                )
+                target = None
+                for idx in range(len(self.context.context) - 1, -1, -1):
+                    if self.context.context[idx].get("role") == ROLE_ASSISTANT:
+                        target = idx
+                        break
+                if target is None:
+                    console.log(
+                        "[yellow]Warning: PRE_RESPONSE_TO_USER found no assistant entry to update[/yellow]"
+                    )
+                else:
+                    self.context.update_message(
+                        target,
+                        {
+                            "role": ROLE_ASSISTANT,
+                            "content": final_content,
+                            **reasoning_kw,
+                        },
+                    )
             except Exception as e:
                 console.log(
                     f"[yellow]Warning: PRE_RESPONSE_TO_USER update_message failed: {e}[/yellow]"
@@ -475,7 +514,9 @@ class RootAgent(AgentCore):
         except Exception:
             pass
 
-    def reset_context(self, strategy: ContextResetStrategies):
+    def reset_context(self, strategy: ContextResetStrategies) -> None:
+        if not self.context.context:
+            return
         if strategy == ContextResetStrategies.SUMMARY:
             return self.compact_context()
 
@@ -488,7 +529,7 @@ class RootAgent(AgentCore):
         )
 
         # nuke, default case
-        first_prompt = self.context()[0]
+        first_prompt = copy_entry(self.context.context[0])
         old_context = self.context
         ctx = new_context(session_id=self.context.session_id, resumed_after="reset")
         ctx.append(first_prompt)
@@ -519,10 +560,14 @@ class RootAgent(AgentCore):
     def compact_context(
         self,
         guideline_from_user_on_what_to_keep: Optional[str] = None,
-        is_auto_compact=False,
-    ):
-        first_prompt = self.context()[0]
+        is_auto_compact: bool = False,
+        in_flight_reply: Optional[Dict[str, Any]] = None,
+    ) -> None:
         old_context = self.context
+        raw = old_context.context
+        if not raw:
+            return
+        first_prompt = copy_entry(raw[0])
 
         # Fire CONTEXT_COMPACT_PRE hook before LLM summarization
         HookExecutor.run_context_hooks(
@@ -543,7 +588,7 @@ class RootAgent(AgentCore):
         ctx.start_watching()
         ctx.append(first_prompt)
         # add in messages from old context
-        for i in old_context.context[1:]:
+        for i in raw[1:]:
             ctx.append(i)
 
         # Add a summary message to the context
@@ -552,15 +597,15 @@ class RootAgent(AgentCore):
             content=guideline_for_compacting,
         )
 
-        # Generate the summary
-        response = call(context=ctx(), model_str=self.model_str)
-
-        # we have no more use of the temporary summary context
-        ctx.delete()
+        # Generate the summary; the scratch context is released on all paths
+        try:
+            response = call(context=ctx(), model_str=self.model_str)
+        finally:
+            ctx.delete()
 
         summary_msg = response.message.content
 
-        if not is_auto_compact:
+        if not is_auto_compact and self.compaction_strategy == "summary_only":
             # Create the summary message
             summary_msg = (
                 "\n\n---\n\n### Summary of context\n\n" + response.message.content
@@ -572,14 +617,31 @@ class RootAgent(AgentCore):
         # Create new context with original system prompt and summary
         n_ctx = new_context(session_id=self.context.session_id, resumed_after="compact")
         n_ctx.append(first_prompt)
-        n_ctx.add(role="user", content=summary_msg)
+        tail: List[Dict[str, Any]] = []
+        if self.compaction_strategy == "keep_tail":
+            tail = select_keep_tail_tail(
+                raw, self.compaction_keep_tail_items, in_flight_reply
+            )
+            for e in tail:
+                n_ctx.append(e)
+        summary_entry: Dict[str, Any] = {
+            "role": ROLE_USER,
+            "content": summary_msg,
+            COMPACTION_SUMMARY_MARKER: True,
+        }
+        n_ctx.append(summary_entry)
         self.context = n_ctx
         # The old counter referred to the discarded context. The summary
         # itself was just measured: its completion_tokens approximate the
         # new context's prompt size (system prompt + summary, excluding the
         # re-appended reply). Seed with that; exact count arrives with the
         # next real request.
-        seed = (response.usage or {}).get("completion_tokens", 0) or 0
+        completion = (response.usage or {}).get("completion_tokens", 0) or 0
+        if self.compaction_strategy == "keep_tail":
+            tail_len = sum(_text_len(e.get("content")) for e in tail)
+            seed = completion + (_text_len(first_prompt.get("content")) + tail_len) // 4
+        else:
+            seed = completion
         self.current_prompt_tokens = seed if isinstance(seed, int) else 0
         self.context.start_watching(interval=_DEFAULT_WATCH_INTERVAL)
         self._notify_context_editor(old_context)
@@ -590,6 +652,8 @@ class RootAgent(AgentCore):
                 "previous_context_file": str(old_context.path),
                 "context_file": str(self.context.path),
                 "summary_preview": preview_content(summary_msg),
+                "strategy": self.compaction_strategy,
+                "kept_count": len(tail),
             },
         )
 
@@ -600,5 +664,6 @@ class RootAgent(AgentCore):
             agent=self,
             summary=summary_msg,
             is_auto_compact=is_auto_compact,
+            extra_event_data={"strategy": self.compaction_strategy},
         )
         return

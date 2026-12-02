@@ -240,6 +240,42 @@ class SlashCommandChecker:
             self.root_agent.model_str = new_model
             return f"[green]Model changed:[/green] {old_model} → {new_model}"
 
+        def handle_compact_strategy(line: str) -> str | None:
+            """Handle /compact-strategy - show or set the compaction strategy."""
+            parts = line.strip().split(maxsplit=1)
+            args = parts[1].strip() if len(parts) > 1 else ""
+            if not args:
+                return (
+                    f"Current compaction strategy: {self.root_agent.compaction_strategy} "
+                    f"(keep_tail_items: {self.root_agent.compaction_keep_tail_items})"
+                )
+            tokens = args.split()
+            name = tokens[0]
+            if name not in ("summary_only", "keep_tail"):
+                return (
+                    f"[red]Unknown compaction strategy '{name}'. "
+                    "Choose: summary_only or keep_tail[/red]"
+                )
+            if name == "summary_only" and len(tokens) > 1:
+                return "[red]summary_only takes no item count[/red]"
+            n = None
+            if len(tokens) > 1:
+                try:
+                    n = int(tokens[1])
+                except ValueError:
+                    return (
+                        f"[red]Invalid item count '{tokens[1]}': "
+                        "must be an integer[/red]"
+                    )
+                if n < 1:
+                    return "[red]Item count must be >= 1[/red]"
+            self.root_agent.compaction_strategy = name
+            if n is not None:
+                self.root_agent.compaction_keep_tail_items = n
+            return f"[green]Compaction strategy set to {name}[/green]" + (
+                f" (keep_tail_items: {n})" if n is not None else ""
+            )
+
         def _diff_namespaces(
             old: dict[str, dict[str, Any]],
             new: dict[str, dict[str, Any]],
@@ -295,6 +331,7 @@ class SlashCommandChecker:
             "/help": handle_help,
             "/name": handle_name,
             "/model": handle_model,
+            "/compact-strategy": handle_compact_strategy,
             "/reload": handle_reload,
         }
 
@@ -309,6 +346,7 @@ class SlashCommandChecker:
             "/help": "Show this help message",
             "/name": "Set or show the agent display name",
             "/model": "Swap the LLM model mid-session (format: <backend>/<model>)",
+            "/compact-strategy": "Show or set the compaction strategy (summary_only or keep_tail [N])",
             "/reload": "Re-read settings.yaml namespaces (does not reload hooks or MCP)",
         }
 
@@ -331,6 +369,10 @@ class SlashCommandChecker:
                 "llama_cpp": None,
                 "open_router": None,
                 "generic": None,
+            },
+            "/compact-strategy": {
+                "summary_only": None,
+                "keep_tail": None,
             },
         }
 

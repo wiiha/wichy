@@ -6,10 +6,19 @@ import pytest
 
 from wichy.agent_builder import (
     AgentBuilder,
+    CompactionConfigError,
     RootAgentNotFoundError,
     ModelNotSpecifiedError,
     SystemPromptEmptyError,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolate_compaction_settings(monkeypatch):
+    """Keep every build independent of the developer's real settings.yaml."""
+    monkeypatch.setattr(
+        "wichy.agent_builder.resolved_compaction_settings", lambda: None
+    )
 
 
 class MockRootAgentDesc:
@@ -387,7 +396,10 @@ class TestAgentBuilder:
             root_agent_descriptions=[root_agent_desc],
         )
 
-        with patch("wichy.agent_builder.environment_information") as mock_env:
+        with (
+            patch("wichy.agent_builder.skills_information"),
+            patch("wichy.agent_builder.environment_information") as mock_env,
+        ):
             mock_env.return_value = "OS: TestOS"
             agent = builder.build()
             system_msg = [
@@ -421,3 +433,121 @@ class TestAgentBuilder:
                 msg for msg in agent.context.context if msg["role"] == "system"
             ][0]
             assert "environment" not in system_msg["content"].lower()
+
+    def test_builder_cli_over_settings(
+        self,
+        monkeypatch,
+        mock_cli_config,
+        mock_tools,
+        mock_skills,
+        mock_root_agent_descriptions,
+    ):
+        """Test that CLI compaction flags win over YAML settings."""
+        monkeypatch.setattr(
+            "wichy.agent_builder.resolved_compaction_settings",
+            lambda: {"strategy": "summary_only", "keep_tail_items": 20},
+        )
+        mock_cli_config.compaction_strategy = "keep_tail"
+        mock_cli_config.compaction_keep_tail_items = 3
+        builder = AgentBuilder(
+            cli_config=mock_cli_config,
+            tools=mock_tools,
+            skills=mock_skills,
+            root_agent_descriptions=mock_root_agent_descriptions,
+        )
+        agent = builder.build()
+        assert agent.compaction_strategy == "keep_tail"
+        assert agent.compaction_keep_tail_items == 3
+
+    def test_builder_settings_over_default(
+        self,
+        monkeypatch,
+        mock_cli_config,
+        mock_tools,
+        mock_skills,
+        mock_root_agent_descriptions,
+    ):
+        """Test that YAML settings are used when no CLI flag is given."""
+        monkeypatch.setattr(
+            "wichy.agent_builder.resolved_compaction_settings",
+            lambda: {"strategy": "keep_tail", "keep_tail_items": 20},
+        )
+        builder = AgentBuilder(
+            cli_config=mock_cli_config,
+            tools=mock_tools,
+            skills=mock_skills,
+            root_agent_descriptions=mock_root_agent_descriptions,
+        )
+        agent = builder.build()
+        assert agent.compaction_strategy == "keep_tail"
+        assert agent.compaction_keep_tail_items == 20
+
+    def test_builder_invalid_settings_value_fails_build(
+        self,
+        monkeypatch,
+        mock_cli_config,
+        mock_tools,
+        mock_skills,
+        mock_root_agent_descriptions,
+    ):
+        """Test that invalid YAML values raise CompactionConfigError."""
+        for bad in (
+            {"strategy": "bogus"},
+            {"keep_tail_items": 0},
+            {"keep_tail_items": "abc"},
+        ):
+            monkeypatch.setattr(
+                "wichy.agent_builder.resolved_compaction_settings", lambda bad=bad: bad
+            )
+            builder = AgentBuilder(
+                cli_config=mock_cli_config,
+                tools=mock_tools,
+                skills=mock_skills,
+                root_agent_descriptions=mock_root_agent_descriptions,
+            )
+            with pytest.raises(CompactionConfigError):
+                builder.build()
+
+    def test_builder_missing_namespace_uses_default(
+        self,
+        monkeypatch,
+        mock_cli_config,
+        mock_tools,
+        mock_skills,
+        mock_root_agent_descriptions,
+    ):
+        """Test that a missing namespace falls back to the defaults."""
+        monkeypatch.setattr(
+            "wichy.agent_builder.resolved_compaction_settings", lambda: None
+        )
+        builder = AgentBuilder(
+            cli_config=mock_cli_config,
+            tools=mock_tools,
+            skills=mock_skills,
+            root_agent_descriptions=mock_root_agent_descriptions,
+        )
+        agent = builder.build()
+        assert agent.compaction_strategy == "summary_only"
+        assert agent.compaction_keep_tail_items == 10
+
+    def test_builder_bool_items_rejected(
+        self,
+        monkeypatch,
+        mock_cli_config,
+        mock_tools,
+        mock_skills,
+        mock_root_agent_descriptions,
+    ):
+        """Test that a boolean item count is rejected (bool is an int subclass)."""
+        monkeypatch.setattr(
+            "wichy.agent_builder.resolved_compaction_settings",
+            lambda: {"keep_tail_items": True},
+        )
+        builder = AgentBuilder(
+            cli_config=mock_cli_config,
+            tools=mock_tools,
+            skills=mock_skills,
+            root_agent_descriptions=mock_root_agent_descriptions,
+        )
+        with pytest.raises(CompactionConfigError):
+            builder.build()
