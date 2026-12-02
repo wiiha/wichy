@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from pathlib import Path
 import sys
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, NamedTuple, Optional, Union, cast
 import fnmatch
 import threading
 
@@ -21,6 +21,7 @@ from wichy.helpers.prompt import preprocess_prompt
 from wichy.llm_backend import (
     LLMBackendContextLimitReached,
     LLMBackendMultimodalNotSupported,
+    LLMResponse,
     Message,
     call,
 )
@@ -35,6 +36,36 @@ console_task_agents = Console(quiet=True)
 # Turn-count warning threshold
 # ---------------------------------------------------------------------------
 _TURNS_WARNING_THRESHOLD = 5
+
+_RECOVERY_WARNING = "This answer will be your last. Provide your final answer now."
+_RECOVERY_SUMMARY_PROMPT = (
+    "Your task is ending. Summarize your task result now, focusing on the most "
+    "recent information in this conversation. No tools are available. This "
+    "answer will be your last."
+)
+
+
+class _AttemptResult(NamedTuple):
+    terminal: bool
+    value: str
+
+
+def _is_empty_final_content(content: Optional[Union[str, List[Dict]]]) -> bool:
+    """None or whitespace-only str is empty; non-str content is non-empty."""
+    return content is None or (isinstance(content, str) and content.strip() == "")
+
+
+def _coerce_final_content(content: Optional[Union[str, List[Dict]]]) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return str(content)
+
+
+def _is_path_b_empty(agent: "TaskAgent") -> bool:
+    return agent._max_turns is not None and agent._turns_used >= agent._max_turns
+
 
 # ---------------------------------------------------------------------------
 # Global in-memory registries of running and historical task agents
@@ -611,14 +642,24 @@ class TaskAgent(AgentCore):
             if self._stop_event.is_set():
                 if self._killed.is_set():
                     return _TASK_KILLED_RESULT
-                return self._gen_summary()
+                return _coerce_final_content(self._gen_summary())
+
+            if _is_empty_final_content(response.message.content):
+                trigger = "path_b" if _is_path_b_empty(self) else "path_a"
+                if response.message.finish_reason == "tool_calls" and not getattr(
+                    response.message, "tool_calls", None
+                ):
+                    # core appends the empty assistant entry before this
+                    # hook; drop it so no empty entry precedes recovery.
+                    self.context.drop(1)
+                return self._recover_empty_final_response(trigger)
 
             # Append assistant message with reasoning if present
             entry = {"role": ROLE_ASSISTANT, "content": response.message.content}
             if response.message.reasoning:
                 entry["reasoning"] = response.message.reasoning
             self.context.append(entry)
-            return response.message.content
+            return _coerce_final_content(response.message.content)
         except KeyboardInterrupt:
             return self._handle_interrupt(
                 fallback_exception=Exception("user aborted execution of " + self._name)
@@ -630,6 +671,79 @@ class TaskAgent(AgentCore):
             # last context entry that made it go BOOM.
             self.context.drop()
             return self._handle_interrupt(fallback_exception=e)
+
+    def _append_recovered_entry(self, message: Message) -> None:
+        content = _coerce_final_content(message.content)
+        if not content.strip():
+            return
+        entry: Dict = {"role": ROLE_ASSISTANT, "content": message.content}
+        if message.reasoning:
+            entry["reasoning"] = message.reasoning
+        self.context.append(entry)
+
+    def _recovery_call(self) -> LLMResponse:
+        try:
+            return cast(
+                LLMResponse,
+                call(self.context(tick=True), None, model_str=self.model_str),
+            )
+        except LLMBackendMultimodalNotSupported as e:
+            console_task_agents.log(
+                f"[yellow]Multimodal not supported: {e.message}[/yellow]"
+            )
+            console_task_agents.log("[yellow]Attempting to fix context...[/yellow]")
+            if not self._fix_multimodal_context():
+                raise
+            console_task_agents.log("[yellow]Fixed context, retrying...[/yellow]")
+            return cast(
+                LLMResponse, call(self.context(), None, model_str=self.model_str)
+            )
+
+    def _killed_or_stopped_result(self) -> Optional[_AttemptResult]:
+        if self._killed.is_set():
+            return _AttemptResult(True, _TASK_KILLED_RESULT)
+        if self._stop_event.is_set():
+            return _AttemptResult(True, _coerce_final_content(self._gen_summary()))
+        return None
+
+    def _recovery_attempt(self, attempt: str, trigger: str) -> _AttemptResult:
+        early = self._killed_or_stopped_result()
+        if early is not None:
+            return early
+        prompt = _RECOVERY_WARNING if attempt == "forced" else _RECOVERY_SUMMARY_PROMPT
+        self._emit_event(
+            "task_agent_final_response_recovery",
+            {"attempt": attempt, "trigger": trigger, "model_str": self.model_str},
+        )
+        self.context.add(role=ROLE_USER, content=prompt)
+        try:
+            response: LLMResponse = self._recovery_call()
+        except LLMBackendContextLimitReached as e:
+            self._emit_llm_call_failed(e, len(self.context.context), 0)
+            self.context.drop()
+            return self._killed_or_stopped_result() or _AttemptResult(True, "")
+        except Exception as e:
+            self._emit_llm_call_failed(e, len(self.context.context), 0)
+            after = self._killed_or_stopped_result()
+            if after is not None:
+                return after
+            return _AttemptResult(attempt == "summary", "")
+        if self._killed.is_set():
+            return _AttemptResult(True, _TASK_KILLED_RESULT)
+        message = response.message
+        content = _coerce_final_content(message.content)
+        if content.strip():
+            self._append_recovered_entry(message)
+            return _AttemptResult(True, content)
+        if self._stop_event.is_set():
+            return _AttemptResult(True, _coerce_final_content(self._gen_summary()))
+        return _AttemptResult(attempt == "summary", "")
+
+    def _recover_empty_final_response(self, trigger: str) -> str:
+        forced = self._recovery_attempt("forced", trigger)
+        if forced.terminal:
+            return forced.value
+        return self._recovery_attempt("summary", trigger).value
 
     def _gen_summary(self):
         c = (
