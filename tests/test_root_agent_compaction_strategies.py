@@ -511,7 +511,7 @@ class TestStage3KeepTail:
         expected = 100 + (40 + 20) // 4
         assert agent.current_prompt_tokens == expected
 
-    def test_keep_tail_manual_suppresses_prefix_and_print(self):
+    def test_keep_tail_manual_prints_summary_and_stores_raw(self):
         entries = [
             {"role": "system", "content": "System prompt."},
             {"role": "user", "content": "u1"},
@@ -522,7 +522,13 @@ class TestStage3KeepTail:
 
         with patch("wichy.root_agent.root_agent.call") as mock_call:
             mock_call.return_value = _summary_response("Summary.", 10)
-            agent.compact_context()
+            with patch("wichy.root_agent.root_agent.user_console") as mock_console:
+                agent.compact_context()
+            printed = "".join(
+                call.args[0].markup for call in mock_console.print.call_args_list
+            )
+        assert "Summary of context" in printed
+        assert "Summary." in printed
 
         summary_entry = agent.context.context[-1]
         assert not summary_entry["content"].startswith("---")

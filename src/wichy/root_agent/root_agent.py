@@ -605,14 +605,18 @@ class RootAgent(AgentCore):
 
         summary_msg = response.message.content
 
-        if not is_auto_compact and self.compaction_strategy == "summary_only":
-            # Create the summary message
-            summary_msg = (
-                "\n\n---\n\n### Summary of context\n\n" + response.message.content
+        if not is_auto_compact:
+            # Manual compacts always show the user the summary so they can
+            # verify compaction ran; storage decoration differs by strategy.
+            user_console.print(
+                Markdown(
+                    "\n\n---\n\n### Summary of context\n\n" + response.message.content
+                )
             )
-
-            # Print the summary
-            user_console.print(Markdown(summary_msg))
+            if self.compaction_strategy == "summary_only":
+                summary_msg = (
+                    "\n\n---\n\n### Summary of context\n\n" + response.message.content
+                )
 
         # Create new context with original system prompt and summary
         n_ctx = new_context(session_id=self.context.session_id, resumed_after="compact")
