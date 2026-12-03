@@ -208,12 +208,12 @@ class TestProcessWithAutoCompaction:
                 # Verify compact_context was called exactly twice:
                 # 1. After first LLM call threshold check (line 256-257)
                 # 2. After final token threshold check (line 297-298)
-                assert mock_compact.call_count == 2, (
-                    f"Expected compact_context to be called exactly twice, "
+                assert mock_compact.call_count == 1, (
+                    f"Expected compact_context to be called exactly once, "
                     f"but it was called {mock_compact.call_count} times"
                 )
 
-    def test_process_resets_tokens_after_auto_compaction(self):
+    def test_process_counter_holds_reapplied_usage_after_auto_compaction(self):
         """Test that current_prompt_tokens is reset to 0 after auto-compaction."""
         # High prompt_tokens to trigger compaction
         main_response = self._create_mock_llm_response(
@@ -233,7 +233,7 @@ class TestProcessWithAutoCompaction:
 
                 # After process() with auto-compaction, tokens should be reset to 0
                 # (reset by _auto_compact_context)
-                assert self.root_agent.current_prompt_tokens == 0
+                assert self.root_agent.current_prompt_tokens == 2000
 
     def test_process_context_append_was_called(self):
         """Test that context.append was called with user message and assistant response.
@@ -349,8 +349,8 @@ class TestProcessWithAutoCompaction:
                 # 2. After final threshold check (line 297-298), after tool loop ends
                 #    - tokens still 2000 (no _update_token_counts in the while loop)
                 #    - threshold still exceeded
-                assert mock_compact.call_count == 2, (
-                    f"Expected compact_context to be called exactly twice, "
+                assert mock_compact.call_count == 1, (
+                    f"Expected compact_context to be called exactly once, "
                     f"but it was called {mock_compact.call_count} times"
                 )
 
@@ -702,3 +702,466 @@ class TestReasoningPersistence:
         ]
         assert len(assistant_calls) >= 1
         assert "reasoning" not in assistant_calls[0]
+
+
+class TestTurnFlags:
+    """Tests for the per-turn compaction flags."""
+
+    def _make_agent(self, messages):
+        mock_context = MagicMock()
+        mock_context.return_value = messages
+        mock_context.context = messages
+        mock_context.__len__ = MagicMock(return_value=len(messages))
+        mock_context.append = MagicMock()
+        mock_context.add = MagicMock()
+        mock_context.add_log = MagicMock()
+        mock_context.start_watching = MagicMock()
+        mock_context.stop_watching = MagicMock()
+        mock_context.delete = MagicMock()
+        agent = RootAgent(
+            model_str="ollama/test",
+            tools=[MockTool()],
+            context=mock_context,
+            name="test-agent",
+            agent_has_first_initiative=False,
+        )
+        return agent
+
+    def test_compact_context_entry_clears_turn_flags(self):
+        """compact_context clears the per-turn flags on entry."""
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Tell me about Python."},
+        ]
+        agent = self._make_agent(messages)
+        agent._compacted_this_turn = True
+        agent._pending_compaction = True
+
+        mock_response = Mock()
+        mock_response.message = Mock()
+        mock_response.message.content = "A summary."
+
+        with patch("wichy.root_agent.root_agent.call") as mock_call:
+            mock_call.return_value = mock_response
+            agent.compact_context()
+
+        assert agent._compacted_this_turn is False
+        assert agent._pending_compaction is False
+
+    def test_turn_flags_cleared_when_llm_call_raises(self):
+        """The turn flags are cleared even when the LLM call raises."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+
+        with patch("wichy.root_agent.root_agent.call") as mock_call:
+            mock_call.side_effect = Exception("boom")
+            with pytest.raises(Exception):
+                agent.process("Hello")
+
+        assert agent._compacted_this_turn is False
+        assert agent._pending_compaction is False
+
+
+class TestSite1Deferral:
+    """Tests for site-1 auto-compaction deferral on tool-call responses."""
+
+    def _make_agent(self, messages):
+        mock_context = MagicMock()
+        mock_context.return_value = messages
+        mock_context.context = messages
+        mock_context.__len__ = MagicMock(return_value=len(messages))
+        mock_context.append = Mock(side_effect=lambda entry: messages.append(entry))
+        mock_context.add_log = MagicMock()
+        mock_context.start_watching = MagicMock()
+        mock_context.stop_watching = MagicMock()
+        mock_context.delete = MagicMock()
+        agent = RootAgent(
+            model_str="ollama/test",
+            tools=[MockTool()],
+            context=mock_context,
+            name="test-agent",
+            agent_has_first_initiative=False,
+            auto_compact_threshold=1000,
+        )
+        return agent
+
+    def _mock_response(self, content, prompt_tokens, tool_calls=None):
+        mock_response = MagicMock()
+        mock_response.message = MagicMock()
+        mock_response.message.content = content
+        mock_response.message.role = "assistant"
+        mock_response.message.finish_reason = "tool_calls" if tool_calls else "stop"
+        mock_response.message.tool_calls = tool_calls
+        mock_response.message.reasoning = None
+        mock_response.usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 50,
+            "total_tokens": prompt_tokens + 50,
+        }
+        return mock_response
+
+    def _tool_call(self):
+        mock_tool_call = MagicMock()
+        mock_tool_call.id = "call_123"
+        mock_tool_call.type = "function"
+        mock_tool_call.function = MagicMock()
+        mock_tool_call.function.name = "mock_tool"
+        mock_tool_call.function.arguments = "{}"
+        return mock_tool_call
+
+    def _has_warning(self, messages):
+        return any(
+            entry.get("role") == "user"
+            and "compaction will occur" in str(entry.get("content", ""))
+            for entry in messages
+        )
+
+    def test_site1_tool_call_crossing_defers_and_warns(self):
+        """A tool-call crossing sets the pending flag and warns instead of compacting."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        response = self._mock_response(
+            "I will use a tool.", 2000, tool_calls=[self._tool_call()]
+        )
+        pending_seen = []
+
+        def fake_handle_tools(tools, resp):
+            pending_seen.append(agent._pending_compaction)
+            return False
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context") as mock_auto_compact,
+            patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
+            patch.object(agent, "check_token_threshold", side_effect=[True, False]),
+        ):
+            mock_call.return_value = response
+            agent.process("Hello")
+
+        assert pending_seen == [True]
+        assert mock_auto_compact.call_count == 1
+        assert (
+            mock_auto_compact.call_args.kwargs["in_flight_reply"]["content"]
+            == "I will use a tool."
+        )
+        assert mock_call.call_count == 1
+        assert self._has_warning(messages)
+
+    def test_site1_final_answer_crossing_compacts_immediately(self):
+        """A final-answer crossing compacts immediately and appends no warning."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        response = self._mock_response("Here is the answer.", 2000)
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context") as mock_auto_compact,
+        ):
+            mock_call.return_value = response
+            agent.process("Hello")
+
+        assert mock_auto_compact.call_count == 1
+        assert mock_call.call_count == 1
+        assert not self._has_warning(messages)
+
+    def test_site1_warning_precedes_assistant_tool_call_append(self):
+        """The deferred warning is appended before the assistant tool-call entry."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        response = self._mock_response(
+            "I will use a tool.", 2000, tool_calls=[self._tool_call()]
+        )
+
+        def fake_handle_tools(tools, resp):
+            messages.append(
+                {"role": "assistant", "content": "tool call", "tool_calls": [{}]}
+            )
+            return False
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context"),
+            patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
+        ):
+            mock_call.return_value = response
+            agent.process("Hello")
+
+        warning_index = next(
+            idx
+            for idx, entry in enumerate(messages)
+            if entry.get("role") == "user"
+            and "compaction will occur" in str(entry.get("content", ""))
+        )
+        tool_call_index = next(
+            idx
+            for idx, entry in enumerate(messages)
+            if entry.get("role") == "assistant" and "tool_calls" in entry
+        )
+        assert warning_index < tool_call_index
+
+    def test_site1_deferred_console_notice(self):
+        """The deferred branch prints the auto-compaction deferred notice."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        response = self._mock_response(
+            "I will use a tool.", 2000, tool_calls=[self._tool_call()]
+        )
+
+        def fake_handle_tools(tools, resp):
+            return False
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context"),
+            patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
+            patch("wichy.root_agent.root_agent.user_console") as mock_console,
+        ):
+            mock_call.return_value = response
+            agent.process("Hello")
+
+        printed = " ".join(str(call) for call in mock_console.print.call_args_list)
+        assert "Auto-compaction deferred until end of turn" in printed
+
+
+class TestSite2PendingExecution:
+    """Tests for site-2 execution of deferred auto-compaction."""
+
+    def _make_agent(self, messages, **kwargs):
+        mock_context = MagicMock()
+        mock_context.return_value = messages
+        mock_context.context = messages
+        mock_context.__len__ = MagicMock(return_value=len(messages))
+        mock_context.append = Mock(side_effect=lambda entry: messages.append(entry))
+        mock_context.add_log = MagicMock()
+        mock_context.start_watching = MagicMock()
+        mock_context.stop_watching = MagicMock()
+        mock_context.delete = MagicMock()
+        mock_context.path = MagicMock()
+        mock_context.session_id = "test-session"
+        agent = RootAgent(
+            model_str="ollama/test",
+            tools=[MockTool()],
+            context=mock_context,
+            name="test-agent",
+            agent_has_first_initiative=False,
+            auto_compact_threshold=1000,
+            **kwargs,
+        )
+        return agent
+
+    def _mock_response(self, content, prompt_tokens, tool_calls=None):
+        mock_response = MagicMock()
+        mock_response.message = MagicMock()
+        mock_response.message.content = content
+        mock_response.message.role = "assistant"
+        mock_response.message.finish_reason = "tool_calls" if tool_calls else "stop"
+        mock_response.message.tool_calls = tool_calls
+        mock_response.message.reasoning = None
+        mock_response.usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 50,
+            "total_tokens": prompt_tokens + 50,
+        }
+        return mock_response
+
+    def _tool_call(self):
+        mock_tool_call = MagicMock()
+        mock_tool_call.id = "call_123"
+        mock_tool_call.type = "function"
+        mock_tool_call.function = MagicMock()
+        mock_tool_call.function.name = "mock_tool"
+        mock_tool_call.function.arguments = "{}"
+        return mock_tool_call
+
+    def test_site2_executes_pending_compaction_once(self):
+        """Site 1 defers; site 2 executes the pending compaction exactly once."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        tool_response = self._mock_response(
+            "I will use a tool.", 2000, tool_calls=[self._tool_call()]
+        )
+        final_response = self._mock_response("Here is the answer.", 500)
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context") as mock_auto_compact,
+            patch.object(agent, "handle_tools", side_effect=[True, False]),
+            patch.object(
+                agent, "check_token_threshold", side_effect=[True, False, False]
+            ),
+        ):
+            mock_call.side_effect = [tool_response, final_response]
+            agent.process("Hello")
+
+        assert mock_auto_compact.call_count == 1
+        kwargs = mock_auto_compact.call_args.kwargs
+        assert "in_flight_reply" in kwargs
+        assert kwargs["in_flight_reply"]["content"] == "Here is the answer."
+
+    def test_site2_compacts_on_threshold_raised_by_tool_results(self):
+        """A threshold crossing at site 2 alone triggers compaction."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        response = self._mock_response("Here is the answer.", 500)
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context") as mock_auto_compact,
+            patch.object(agent, "check_token_threshold", side_effect=[False, True]),
+        ):
+            mock_call.return_value = response
+            agent.process("Hello")
+
+        assert mock_auto_compact.call_count == 1
+
+    def test_site2_pre_swap_failure_keeps_reply_and_clears_pending(self):
+        """A site-2 compaction failure is logged and the turn continues."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        tool_response = self._mock_response(
+            "I will use a tool.", 2000, tool_calls=[self._tool_call()]
+        )
+        final_response = self._mock_response("Here is the answer.", 500)
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "_auto_compact_context") as mock_auto_compact,
+            patch.object(agent, "handle_tools", side_effect=[True, False]),
+            patch.object(agent, "check_token_threshold", side_effect=[True, False]),
+            patch("wichy.root_agent.root_agent.console") as mock_console,
+        ):
+            mock_auto_compact.side_effect = Exception("boom")
+            mock_call.side_effect = [tool_response, final_response]
+            agent.process("Hello")
+
+        assert mock_auto_compact.call_count == 1
+        reply_count = sum(
+            1
+            for entry in messages
+            if entry.get("role") == "assistant"
+            and entry.get("content") == "Here is the answer."
+        )
+        assert reply_count == 1
+        assert agent._pending_compaction is False
+        assert mock_console.log.called
+
+    def test_site2_post_swap_failure_treated_as_success(self):
+        """A post-swap start_watching failure does not fail compact_context."""
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Tell me about Python."},
+        ]
+        agent = self._make_agent(messages)
+        summary_response = Mock()
+        summary_response.message = Mock()
+        summary_response.message.content = "A summary."
+        summary_response.usage = {"completion_tokens": 10}
+        scratch = MagicMock()
+        scratch.context = []
+        new_ctx = MagicMock()
+        new_ctx.context = []
+        new_ctx.start_watching = Mock(side_effect=RuntimeError("watch boom"))
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch(
+                "wichy.root_agent.root_agent.new_context",
+                side_effect=[scratch, new_ctx],
+            ),
+            patch("wichy.root_agent.root_agent.console"),
+        ):
+            mock_call.return_value = summary_response
+            agent.compact_context()
+
+        assert agent.context is new_ctx
+        scratch.stop_watching.assert_called_once_with()
+        scratch.delete.assert_called_once_with()
+
+    def test_compact_context_scratch_deleted_on_summary_failure(self):
+        """The scratch context is cleaned up when the summary call raises."""
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Tell me about Python."},
+        ]
+        agent = self._make_agent(messages)
+        scratch = MagicMock()
+        scratch.context = []
+        new_ctx = MagicMock()
+        new_ctx.context = []
+
+        with (
+            patch(
+                "wichy.root_agent.root_agent.call",
+                side_effect=RuntimeError("boom"),
+            ),
+            patch(
+                "wichy.root_agent.root_agent.new_context",
+                side_effect=[scratch, new_ctx],
+            ),
+        ):
+            with pytest.raises(RuntimeError):
+                agent.compact_context()
+
+        scratch.stop_watching.assert_called_once_with()
+        scratch.delete.assert_called_once_with()
+
+    def test_compact_context_scratch_deleted_on_success(self):
+        """The scratch context is cleaned up after a successful summary."""
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Tell me about Python."},
+        ]
+        agent = self._make_agent(messages)
+        summary_response = Mock()
+        summary_response.message = Mock()
+        summary_response.message.content = "A summary."
+        summary_response.usage = {"completion_tokens": 10}
+        scratch = MagicMock()
+        scratch.context = []
+        new_ctx = MagicMock()
+        new_ctx.context = []
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch(
+                "wichy.root_agent.root_agent.new_context",
+                side_effect=[scratch, new_ctx],
+            ),
+        ):
+            mock_call.return_value = summary_response
+            agent.compact_context()
+
+        scratch.stop_watching.assert_called_once_with()
+        scratch.delete.assert_called_once_with()
+
+    def test_context_compacted_event_emitted_once_on_deferred_path(self):
+        """The deferred path emits exactly one context_compacted event."""
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        agent = self._make_agent(messages)
+        tool_response = self._mock_response(
+            "I will use a tool.", 2000, tool_calls=[self._tool_call()]
+        )
+        final_response = self._mock_response("Here is the answer.", 500)
+        summary_response = Mock()
+        summary_response.message = Mock()
+        summary_response.message.content = "A summary."
+        summary_response.usage = {"completion_tokens": 10}
+
+        with (
+            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(agent, "handle_tools", side_effect=[True, False]),
+            patch.object(
+                agent, "check_token_threshold", side_effect=[True, False, False]
+            ),
+            patch.object(agent, "_emit_event") as mock_emit,
+        ):
+            mock_call.side_effect = [tool_response, final_response, summary_response]
+            agent.process("Hello")
+
+        compact_events = [
+            call
+            for call in mock_emit.call_args_list
+            if call.args[0] == "context_compacted"
+        ]
+        assert len(compact_events) == 1
+        assert compact_events[0].args[1]["is_auto_compact"] is True

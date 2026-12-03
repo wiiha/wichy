@@ -11,7 +11,7 @@ from wichy.context.handler import context_from_file
 from wichy.helpers.environment_info import environment_information
 from wichy.helpers.prompt import preprocess_prompt
 from wichy.root_agent.helpers import ParsedRootAgentDesc, parse_root_agent_markdown_desc
-from wichy.root_agent.root_agent import RootAgent
+from wichy.root_agent.root_agent import POST_COMPACTION_NUDGE_DEFAULT, RootAgent
 from wichy.skills.skills_info import skills_information
 from wichy.tools.base import BaseTool
 
@@ -122,9 +122,12 @@ class AgentBuilder:
             # If we load a previous context, then agent dont go first.
             agent_goes_first = False
 
-        compaction_strategy, compaction_keep_tail_items = (
-            self._resolve_compaction_settings()
-        )
+        (
+            compaction_strategy,
+            compaction_keep_tail_items,
+            post_compaction_message,
+            post_compaction_auto_process,
+        ) = self._resolve_compaction_settings()
 
         # 4. Create RootAgent instance
         root_agent = RootAgent(
@@ -138,6 +141,8 @@ class AgentBuilder:
             auto_compact_threshold=self.cli_config.auto_compact_threshold,
             compaction_strategy=compaction_strategy,
             compaction_keep_tail_items=compaction_keep_tail_items,
+            post_compaction_message=post_compaction_message,
+            post_compaction_auto_process=post_compaction_auto_process,
         )
 
         # 5. Add system prompt if fresh conversation (no context provided)
@@ -146,11 +151,17 @@ class AgentBuilder:
 
         return root_agent
 
-    def _resolve_compaction_settings(self) -> tuple[str, int]:
-        """Resolve compaction strategy and keep-tail count, validating them."""
+    def _resolve_compaction_settings(self) -> tuple[str, int, str, bool]:
+        """Resolve compaction strategy, keep-tail count and post-compaction settings."""
         yaml = resolved_compaction_settings()
         settings_strategy = yaml.get("strategy") if yaml else None
         settings_items = yaml.get("keep_tail_items") if yaml else None
+        settings_post_compaction_message = (
+            yaml.get("post_compaction_message") if yaml else None
+        )
+        settings_post_compaction_auto_process = (
+            yaml.get("post_compaction_auto_process") if yaml else None
+        )
         strategy = (
             self.cli_config.compaction_strategy
             if self.cli_config.compaction_strategy is not None
@@ -169,7 +180,26 @@ class AgentBuilder:
             raise CompactionConfigError(
                 "compaction_keep_tail_items must be an integer >= 1"
             )
-        return strategy, items
+        post_compaction_message = (
+            settings_post_compaction_message
+            if settings_post_compaction_message is not None
+            else POST_COMPACTION_NUDGE_DEFAULT
+        )
+        post_compaction_auto_process = (
+            settings_post_compaction_auto_process
+            if settings_post_compaction_auto_process is not None
+            else False
+        )
+        if type(post_compaction_auto_process) is not bool:
+            raise CompactionConfigError(
+                "post_compaction_auto_process must be a boolean"
+            )
+        return (
+            strategy,
+            items,
+            post_compaction_message,
+            post_compaction_auto_process,
+        )
 
     def _select_root_agent(self) -> ParsedRootAgentDesc:
         """Select the root agent based on CLI config."""

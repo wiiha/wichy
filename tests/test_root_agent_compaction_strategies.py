@@ -12,7 +12,11 @@ from wichy.root_agent.compaction import (
     COMPACTION_SUMMARY_MARKER,
     select_keep_tail_tail,
 )
-from wichy.root_agent.root_agent import ContextResetStrategies, RootAgent
+from wichy.root_agent.root_agent import (
+    POST_COMPACTION_NUDGE_DEFAULT,
+    ContextResetStrategies,
+    RootAgent,
+)
 from wichy.tools.base import BaseTool, ParametersModel
 
 
@@ -171,13 +175,8 @@ class TestStage2Plumbing:
 
         assert result == "Answer."
         assert mock_call.call_count == 1
-        assert mock_auto.call_count == 2
-        site1_kwargs = mock_auto.call_args_list[0].kwargs
-        site2_kwargs = mock_auto.call_args_list[1].kwargs
-        assert site1_kwargs.get("in_flight_reply") is None
-        reply = site2_kwargs["in_flight_reply"]
-        assert reply["role"] == "assistant"
-        assert reply["content"] == "Answer."
+        assert mock_auto.call_count == 1
+        assert mock_auto.call_args_list[0].kwargs.get("in_flight_reply") is None
 
     def test_first_prompt_is_a_copy(self):
         agent, mock_context = _make_agent(list(self.messages))
@@ -346,10 +345,12 @@ class TestStage3KeepTail:
 
         built = agent.context.context
         assert built[0]["role"] == "system"
-        assert built[-2].get(COMPACTION_SUMMARY_MARKER) is True
-        assert built[-1]["role"] == "assistant"
-        assert built[-1]["content"] == "Answer."
-        assert built[-1] is not built[-2]
+        assert built[-3].get(COMPACTION_SUMMARY_MARKER) is True
+        assert built[-2]["role"] == "assistant"
+        assert built[-2]["content"] == "Answer."
+        assert built[-1]["role"] == "user"
+        assert built[-1]["content"] == POST_COMPACTION_NUDGE_DEFAULT
+        assert built[-2] is not built[-3]
         assert sum(1 for e in built if e.get("content") == "Answer.") == 1
 
     def test_keep_tail_excludes_in_flight_reply(self):
@@ -671,11 +672,46 @@ class TestStage5EventsHooksRetarget:
             {"role": "assistant", "content": "reply"},
             {"role": "user", "content": "steer"},
         ]
-        agent, ctx, result = self._run_modified_output(entries)
+        agent, ctx = _mk_agent(list(entries))
+
+        def hooks_side_effect(
+            hook_type: HookType, **kwargs: Any
+        ) -> HookExecutionResult:
+            if hook_type == HookType.PRE_RESPONSE_TO_USER:
+                return HookExecutionResult(modified_output="EDITED")
+            return HookExecutionResult()
+
+        with (
+            patch(
+                "wichy.root_agent.root_agent.call",
+                return_value=_turn_response("Answer.", prompt_tokens=10),
+            ),
+            patch(
+                "wichy.root_agent.root_agent.HookExecutor.run_context_hooks",
+                side_effect=hooks_side_effect,
+            ),
+        ):
+            result = agent._process_turn("Hello")
 
         assert result == "EDITED"
-        assert ctx.context[2]["role"] == "assistant"
-        assert ctx.context[2]["content"] == "EDITED"
+        assert [entry["content"] for entry in ctx.context[:4]] == [
+            "System prompt.",
+            "hello",
+            "reply",
+            "steer",
+        ]
+        assistant_indices = [
+            index
+            for index, entry in enumerate(ctx.context)
+            if entry["role"] == "assistant"
+        ]
+        edited_index = next(
+            index
+            for index, entry in enumerate(ctx.context)
+            if entry["role"] == "assistant" and entry["content"] == "EDITED"
+        )
+        assert edited_index == assistant_indices[-1]
+        assert edited_index > 3
         assert ctx.context[3]["role"] == "user"
         assert ctx.context[3]["content"] == "steer"
 

@@ -6,7 +6,7 @@ from rich.markdown import Markdown
 from wichy.agent.core import AgentCore
 from wichy.console import user_console
 from wichy.constants import ROLE_ASSISTANT, ROLE_USER
-from wichy.context.handler import new_context
+from wichy.context.handler import ContextHandler, new_context
 from wichy.event_log import log_event
 from wichy.event_log.schema import preview_content
 from wichy.helpers.console import console
@@ -29,6 +29,18 @@ from wichy.tools import get_tool_definitions
 from wichy.tools.base import BaseTool
 
 _DEFAULT_WATCH_INTERVAL = 2.0
+_COMPACTION_WARNING_MESSAGE = (
+    "The context is approaching its limit and compaction will occur "
+    "after this turn. Wrap up your current work and do not start new "
+    "long-running activities."
+)
+
+POST_COMPACTION_NUDGE_DEFAULT = (
+    "A compaction just occurred. Perform post-compaction session startup: "
+    "verify your working state and continue the task. Report back what "
+    "you did, unless it is clear from the context what you are expected "
+    "to do next -- in that case proceed directly with that work."
+)
 
 
 def _text_len(content: Any) -> int:
@@ -61,6 +73,8 @@ class RootAgent(AgentCore):
         auto_compact_threshold: Optional[int] = None,
         compaction_strategy: str = "summary_only",
         compaction_keep_tail_items: int = 10,
+        post_compaction_message: str = POST_COMPACTION_NUDGE_DEFAULT,
+        post_compaction_auto_process: bool = False,
         print_info_lines: bool = True,
     ):
         super().__init__()
@@ -68,6 +82,12 @@ class RootAgent(AgentCore):
             self.context = context
         else:
             self.context = new_context()
+        self._compacted_this_turn: bool = False
+        self._pending_compaction: bool = False
+        self._nudge_due: bool = False
+        self._nudge_depth: int = 0
+        self._reply_index: int = -1
+        self._reply_context: Optional[ContextHandler] = None
         self._name = name
         self._display_name = display_name
         self._model_str = model_str
@@ -110,6 +130,8 @@ class RootAgent(AgentCore):
         self.auto_compact_threshold = auto_compact_threshold
         self.compaction_strategy: str = compaction_strategy
         self.compaction_keep_tail_items: int = compaction_keep_tail_items
+        self._post_compaction_message: str = post_compaction_message
+        self._post_compaction_auto_process: bool = post_compaction_auto_process
         self.current_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
@@ -271,6 +293,48 @@ class RootAgent(AgentCore):
             self._current_user_line = None
 
     def _process_turn(self, line: str) -> str | None:
+        self._compacted_this_turn = False
+        self._pending_compaction = False
+        self._nudge_due = False
+        try:
+            return self._process_turn_inner(line)
+        finally:
+            self._compacted_this_turn = False
+            self._pending_compaction = False
+            self._nudge_due = False
+            self._nudge_depth = 0
+
+    def _run_nudge_turn(self, nudge_text: str) -> None:
+        saved_line = self._current_user_line
+        saved_flags = (
+            self._compacted_this_turn,
+            self._pending_compaction,
+            self._nudge_due,
+        )
+        saved_reply_index = self._reply_index
+        saved_reply_context = self._reply_context
+        self._nudge_depth = 1
+        try:
+            self._current_user_line = nudge_text
+            self._compacted_this_turn = False
+            self._pending_compaction = False
+            self._nudge_due = False
+            with self.turn_scope():
+                self._process_turn_inner(nudge_text, nudge_turn=True)
+        except Exception as e:
+            console.log(f"[yellow]Post-compaction nudge turn failed: {e}[/yellow]")
+        finally:
+            self._nudge_depth = 0
+            self._current_user_line = saved_line
+            (
+                self._compacted_this_turn,
+                self._pending_compaction,
+                self._nudge_due,
+            ) = saved_flags
+            self._reply_index = saved_reply_index
+            self._reply_context = saved_reply_context
+
+    def _process_turn_inner(self, line: str, *, nudge_turn: bool = False) -> str | None:
         HookExecutor.run_context_hooks(
             HookType.PRE_USER_MESSAGE,
             agent=self,
@@ -279,9 +343,13 @@ class RootAgent(AgentCore):
         )
         self._emit_event(
             "user_message_received",
-            {"content_preview": preview_content(line), "source": "repl"},
+            {
+                "content_preview": preview_content(line),
+                "source": "post_compaction_nudge" if nudge_turn else "repl",
+            },
         )
-        self.context.append({"role": ROLE_USER, "content": line})
+        if not nudge_turn:
+            self.context.append({"role": ROLE_USER, "content": line})
         tool_defs = get_tool_definitions(self.tools)
 
         self._emit_event(
@@ -341,9 +409,20 @@ class RootAgent(AgentCore):
                     "current_prompt_tokens": self.current_prompt_tokens,
                 }
             )
-        # might need to already do a compaction
-        if self.check_token_threshold():
-            self._auto_compact_context()
+        if not self._compacted_this_turn and self.check_token_threshold():
+            if response.message.finish_reason == "tool_calls":
+                self._pending_compaction = True
+                self.context.append(
+                    {"role": ROLE_USER, "content": _COMPACTION_WARNING_MESSAGE}
+                )
+                user_console.print(
+                    "[dim][bold]→[/bold] Root Agent: "
+                    "[yellow]Auto-compaction deferred until end of turn...[/yellow][/dim]"
+                )
+            else:
+                self._auto_compact_context()
+                self._compacted_this_turn = True
+                self._nudge_due = True
         while self.handle_tools(self.tools, response.message):
             self._emit_event(
                 "llm_call_started",
@@ -406,18 +485,44 @@ class RootAgent(AgentCore):
         if response.message.reasoning:
             entry["reasoning"] = response.message.reasoning
         self.context.append(entry)
+        self._reply_index = len(self.context.context) - 1
+        self._reply_context = self.context
+        # The index is recorded rather than re-scanning for the last
+        # assistant entry because a nudge turn (auto-process mode) appends
+        # its own assistant reply after this one; a scan would rewrite the
+        # nudge turn's reply instead of the user-facing answer. If this
+        # mechanism is revisited, keep that ordering in mind.
         # Final token update after processing complete
         self._update_token_counts(response.usage)
-        if self.check_token_threshold():
-            self._auto_compact_context(in_flight_reply=entry)
-            # in the case we auto compacted,
-            # I still want the last response
-            # from the model to be part of
-            # the context.
-            re_entry = {"role": ROLE_ASSISTANT, "content": response.message.content}
-            if response.message.reasoning:
-                re_entry["reasoning"] = response.message.reasoning
-            self.context.append(re_entry)
+        if not self._compacted_this_turn and (
+            self._pending_compaction or self.check_token_threshold()
+        ):
+            self._pending_compaction = False
+            try:
+                self._auto_compact_context(in_flight_reply=entry)
+            except Exception:
+                console.log("[yellow]Compaction failed; will retry next turn.[/yellow]")
+            else:
+                self._compacted_this_turn = True
+                self._nudge_due = True
+                re_entry = {
+                    "role": ROLE_ASSISTANT,
+                    "content": response.message.content,
+                }
+                if response.message.reasoning:
+                    re_entry["reasoning"] = response.message.reasoning
+                self.context.append(re_entry)
+                self._reply_index = len(self.context.context) - 1
+                self._reply_context = self.context
+
+        if self._nudge_due:
+            self._nudge_due = False
+            if self._post_compaction_message:
+                self.context.append(
+                    {"role": ROLE_USER, "content": self._post_compaction_message}
+                )
+                if self._post_compaction_auto_process and self._nudge_depth == 0:
+                    self._run_nudge_turn(self._post_compaction_message)
 
         self._emit_event(
             "root_agent_response_ready",
@@ -445,18 +550,22 @@ class RootAgent(AgentCore):
             if response.message.reasoning:
                 reasoning_kw["reasoning"] = response.message.reasoning
             try:
-                target = None
-                for idx in range(len(self.context.context) - 1, -1, -1):
-                    if self.context.context[idx].get("role") == ROLE_ASSISTANT:
-                        target = idx
-                        break
-                if target is None:
+                if self._reply_context is not self.context:
+                    console.log(
+                        "[yellow]reply entry superseded by a later compaction; hook rewrite skipped[/yellow]"
+                    )
+                elif (
+                    self._reply_context is None
+                    or self._reply_index < 0
+                    or self.context.context[self._reply_index].get("role")
+                    != ROLE_ASSISTANT
+                ):
                     console.log(
                         "[yellow]Warning: PRE_RESPONSE_TO_USER found no assistant entry to update[/yellow]"
                     )
                 else:
                     self.context.update_message(
-                        target,
+                        self._reply_index,
                         {
                             "role": ROLE_ASSISTANT,
                             "content": final_content,
@@ -563,6 +672,9 @@ class RootAgent(AgentCore):
         is_auto_compact: bool = False,
         in_flight_reply: Optional[Dict[str, Any]] = None,
     ) -> None:
+        self._compacted_this_turn = False
+        self._pending_compaction = False
+        self._nudge_due = False
         old_context = self.context
         raw = old_context.context
         if not raw:
@@ -597,11 +709,17 @@ class RootAgent(AgentCore):
             content=guideline_for_compacting,
         )
 
-        # Generate the summary; the scratch context is released on all paths
         try:
             response = call(context=ctx(), model_str=self.model_str)
         finally:
-            ctx.delete()
+            try:
+                ctx.stop_watching()
+            except Exception:
+                pass
+            try:
+                ctx.delete()
+            except Exception:
+                pass
 
         summary_msg = response.message.content
 
@@ -640,14 +758,23 @@ class RootAgent(AgentCore):
         # new context's prompt size (system prompt + summary, excluding the
         # re-appended reply). Seed with that; exact count arrives with the
         # next real request.
-        completion = (response.usage or {}).get("completion_tokens", 0) or 0
-        if self.compaction_strategy == "keep_tail":
-            tail_len = sum(_text_len(e.get("content")) for e in tail)
-            seed = completion + (_text_len(first_prompt.get("content")) + tail_len) // 4
-        else:
-            seed = completion
-        self.current_prompt_tokens = seed if isinstance(seed, int) else 0
-        self.context.start_watching(interval=_DEFAULT_WATCH_INTERVAL)
+        try:
+            completion = (response.usage or {}).get("completion_tokens", 0) or 0
+            if self.compaction_strategy == "keep_tail":
+                tail_len = sum(_text_len(e.get("content")) for e in tail)
+                seed = (
+                    completion
+                    + (_text_len(first_prompt.get("content")) + tail_len) // 4
+                )
+            else:
+                seed = completion
+            self.current_prompt_tokens = seed if isinstance(seed, int) else 0
+        except Exception as e:
+            console.log(f"[yellow]Compaction post-step failed: {e}[/yellow]")
+        try:
+            self.context.start_watching(interval=_DEFAULT_WATCH_INTERVAL)
+        except Exception as e:
+            console.log(f"[yellow]Compaction post-step failed: {e}[/yellow]")
         self._notify_context_editor(old_context)
         self._emit_event(
             "context_compacted",
@@ -662,12 +789,15 @@ class RootAgent(AgentCore):
         )
 
         # Fire CONTEXT_COMPACT_POST hook after context is replaced with summary
-        HookExecutor.run_context_hooks(
-            HookType.CONTEXT_COMPACT_POST,
-            context_handler=self.context,
-            agent=self,
-            summary=summary_msg,
-            is_auto_compact=is_auto_compact,
-            extra_event_data={"strategy": self.compaction_strategy},
-        )
+        try:
+            HookExecutor.run_context_hooks(
+                HookType.CONTEXT_COMPACT_POST,
+                context_handler=self.context,
+                agent=self,
+                summary=summary_msg,
+                is_auto_compact=is_auto_compact,
+                extra_event_data={"strategy": self.compaction_strategy},
+            )
+        except Exception as e:
+            console.log(f"[yellow]Compaction post-step failed: {e}[/yellow]")
         return
