@@ -1,7 +1,6 @@
 """Integration tests for new lifecycle hooks in RootAgent.process()."""
 
 import json
-from unittest.mock import patch
 
 import pytest
 
@@ -14,8 +13,9 @@ from wichy.hooks import (
     HookContext,
     HookResult,
 )
-from wichy.llm_backend import Message
 from wichy.root_agent.root_agent import RootAgent
+
+from tests.root_agent._fakes import fake_invoker_factory, make_response
 
 
 @pytest.fixture(autouse=True)
@@ -30,23 +30,6 @@ def setup_hooks():
 def no_tools():
     """Empty tool list for tests that don't exercise tool calls."""
     return []
-
-
-def _make_response(content="assistant reply", reasoning=None, usage=None):
-    """Build a fake LLM response."""
-    return type(
-        "LLMResponse",
-        (object,),
-        {
-            "message": Message(
-                role=ROLE_ASSISTANT,
-                content=content,
-                reasoning=reasoning,
-                finish_reason="stop",
-            ),
-            "usage": usage,
-        },
-    )()
 
 
 def _make_response_with_none_content(reasoning=None, usage=None):
@@ -97,11 +80,10 @@ class TestPreUserMessageInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory([make_response("hi")]),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("hi")
-            agent.process("hello")
+        agent.process("hello")
 
         assert lengths_seen == [
             1
@@ -126,11 +108,10 @@ class TestPreUserMessageInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory([make_response("hi")]),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("hi")
-            agent.process("user says this")
+        agent.process("user says this")
 
         assert received == ["user says this"]
 
@@ -152,11 +133,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("assistant reply")
-            agent.process("hello")
+        agent.process("hello")
 
         assert lengths_seen == [3]  # system + user + assistant
 
@@ -174,11 +156,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("assistant reply")
-            returned = agent.process("hello")
+        returned = agent.process("hello")
 
         assert returned == "[prefix] assistant reply"
         last_message = agent.context()[-1]
@@ -199,11 +182,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("assistant reply")
-            agent.process("hello")
+        agent.process("hello")
 
         # Read the file directly
         ctx_path = agent.context.path
@@ -226,11 +210,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [_make_response_with_none_content()]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response_with_none_content()
-            returned = agent.process("hello")
+        returned = agent.process("hello")
 
         assert returned is None
         last_message = agent.context()[-1]
@@ -251,11 +236,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [_make_response_with_none_content()]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response_with_none_content()
-            returned = agent.process("hello")
+        returned = agent.process("hello")
 
         assert returned == "(no content)"
         last_message = agent.context()[-1]
@@ -273,13 +259,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply", reasoning="because")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response(
-                "assistant reply", reasoning="because"
-            )
-            agent.process("hello")
+        agent.process("hello")
 
         # __call__() strips reasoning, so read from disk to verify persistence
         ctx_path = agent.context.path
@@ -303,11 +288,12 @@ class TestPreResponseToUserInProcess:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("assistant reply")
-            returned = agent.process("hello")
+        returned = agent.process("hello")
 
         assert returned == "assistant reply"
 
@@ -329,11 +315,12 @@ class TestHookFailureSurvival:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("assistant reply")
-            returned = agent.process("hello")
+        returned = agent.process("hello")
 
         assert returned == "assistant reply"
 
@@ -353,11 +340,12 @@ class TestHookFailureSurvival:
             tools=no_tools,
             context=_fresh_context(tmp_path),
             print_info_lines=False,
+            llm_invoker_factory=fake_invoker_factory(
+                [make_response("assistant reply")]
+            ),
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = _make_response("assistant reply")
-            returned = agent.process("hello")
+        returned = agent.process("hello")
 
         assert returned == "earlier"
         assert agent.context()[-1]["content"] == "earlier"

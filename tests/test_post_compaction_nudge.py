@@ -14,6 +14,8 @@ from wichy.root_agent.compaction import COMPACTION_SUMMARY_MARKER
 from wichy.root_agent.root_agent import POST_COMPACTION_NUDGE_DEFAULT, RootAgent
 from wichy.tools.base import BaseTool, ParametersModel
 
+from tests.root_agent._fakes import fake_invoker_factory
+
 
 def _own_dir(monkeypatch, tmp_path, name):
     d = tmp_path / name
@@ -137,8 +139,11 @@ class TestInjectOnly:
             compaction_keep_tail_items=10,
         )
         turn = _turn_response("Answer.", 2000)
-        summary = _summary_response("Summary of the session.")
-        with patch("wichy.root_agent.root_agent.call", side_effect=[turn, summary]):
+        agent._llm_invoker_factory = fake_invoker_factory([turn])
+        with patch(
+            "wichy.root_agent.root_agent.call",
+            return_value=_summary_response("Summary of the session."),
+        ):
             agent.process("Hello")
         return agent
 
@@ -154,11 +159,11 @@ class TestInjectOnly:
             "I will use a tool.", 2000, tool_calls=[_tool_call()]
         )
         final_turn = _turn_response("Answer.", 500)
-        summary = _summary_response("Summary of the session.")
+        agent._llm_invoker_factory = fake_invoker_factory([tool_turn, final_turn])
         with (
             patch(
                 "wichy.root_agent.root_agent.call",
-                side_effect=[tool_turn, final_turn, summary],
+                return_value=_summary_response("Summary of the session."),
             ),
             patch.object(agent, "handle_tools", side_effect=[True, False]),
         ):
@@ -218,9 +223,13 @@ class TestEmptyMessage:
         _own_dir(monkeypatch, tmp_path, f"empty-message-{uuid.uuid4().hex}")
         agent = _real_agent(monkeypatch, auto_compact_threshold=1)
         agent._post_compaction_message = ""
-        turn = _turn_response("Answer.", 2000)
-        summary = _summary_response("Summary of the session.")
-        with patch("wichy.root_agent.root_agent.call", side_effect=[turn, summary]):
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", 2000)]
+        )
+        with patch(
+            "wichy.root_agent.root_agent.call",
+            return_value=_summary_response("Summary of the session."),
+        ):
             agent.process("Hello")
 
         built = agent.context.context
@@ -258,8 +267,9 @@ class TestNudgeDueLifecycle:
             captured.append(agent._nudge_due)
             return False
 
+        agent._llm_invoker_factory = fake_invoker_factory([response])
+
         with (
-            patch("wichy.root_agent.root_agent.call", return_value=response),
             patch.object(agent, "_auto_compact_context"),
             patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
         ):
@@ -275,12 +285,9 @@ class TestNudgeDueLifecycle:
             "I will use a tool.", 2000, tool_calls=[_tool_call()]
         )
         final_turn = _turn_response("Answer.", 500)
+        agent._llm_invoker_factory = fake_invoker_factory([tool_turn, final_turn])
 
         with (
-            patch(
-                "wichy.root_agent.root_agent.call",
-                side_effect=[tool_turn, final_turn],
-            ),
             patch.object(agent, "_auto_compact_context", side_effect=Exception("boom")),
             patch.object(agent, "handle_tools", side_effect=[True, False]),
             patch("wichy.root_agent.root_agent.console"),
@@ -294,12 +301,10 @@ class TestNudgeDueLifecycle:
         messages = [{"role": "system", "content": "system"}]
         agent, _ = _mock_agent(messages, auto_compact_threshold=1000)
         response = _turn_response("Answer.", 2000)
+        agent._llm_invoker_factory = fake_invoker_factory([response])
 
-        with (
-            patch("wichy.root_agent.root_agent.call", return_value=response),
-            patch.object(
-                agent, "_auto_compact_context", side_effect=RuntimeError("boom")
-            ),
+        with patch.object(
+            agent, "_auto_compact_context", side_effect=RuntimeError("boom")
         ):
             with pytest.raises(RuntimeError):
                 agent.process("Hello")
@@ -394,11 +399,15 @@ class TestAbortPath:
     def test_abort_path_no_nudge(self, monkeypatch, tmp_path):
         _own_dir(monkeypatch, tmp_path, f"abort-path-{uuid.uuid4().hex}")
         agent = _real_agent(monkeypatch, auto_compact_threshold=1)
-        turn = _turn_response("Answer.", 2000)
-        summary = _summary_response("Summary of the session.")
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", 2000)]
+        )
 
         with (
-            patch("wichy.root_agent.root_agent.call", side_effect=[turn, summary]),
+            patch(
+                "wichy.root_agent.root_agent.call",
+                return_value=_summary_response("Summary of the session."),
+            ),
             patch.object(agent, "handle_tools", side_effect=RuntimeError("boom")),
         ):
             with pytest.raises(RuntimeError):
@@ -420,21 +429,20 @@ class TestAutoProcess:
 
     def test_auto_process_runs_nudge_turn(self, monkeypatch, tmp_path):
         agent = self._auto_agent(monkeypatch, tmp_path, "auto-process")
-        turn = _turn_response("Answer.", 2000)
-        summary = _summary_response("Summary of the session.")
-        inner = _turn_response("Nudge done.", 0)
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", 2000), _turn_response("Nudge done.", 0)]
+        )
         with (
             patch(
                 "wichy.root_agent.root_agent.call",
-                side_effect=[turn, summary, inner],
-            ) as mock_call,
+                return_value=_summary_response("Summary of the session."),
+            ),
             patch.object(agent, "_emit_event") as mock_emit,
         ):
             result = agent.process("Hello")
 
         built = agent.context.context
         assert result == "Answer."
-        assert mock_call.call_count >= 2
         assert len(_nudges(built)) == 1
         assert built[-1]["role"] == "assistant"
         assert built[-1]["content"] == "Nudge done."
@@ -450,12 +458,13 @@ class TestAutoProcess:
 
     def test_nudge_turn_failure_delivers_outer_answer(self, monkeypatch, tmp_path):
         agent = self._auto_agent(monkeypatch, tmp_path, "auto-process-fail")
-        turn = _turn_response("Answer.", 2000)
-        summary = _summary_response("Summary of the session.")
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", 2000), Exception("boom")]
+        )
         with (
             patch(
                 "wichy.root_agent.root_agent.call",
-                side_effect=[turn, summary, Exception("boom")],
+                return_value=_summary_response("Summary of the session."),
             ),
             patch("wichy.root_agent.root_agent.console") as mock_console,
         ):
@@ -472,9 +481,9 @@ class TestAutoProcess:
 
     def test_pre_response_rewrite_targets_outer_reply(self, monkeypatch, tmp_path):
         agent = self._auto_agent(monkeypatch, tmp_path, "auto-process-rewrite")
-        turn = _turn_response("Answer.", 2000)
-        summary = _summary_response("Summary of the session.")
-        inner = _turn_response("Nudge done.", 0)
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", 2000), _turn_response("Nudge done.", 0)]
+        )
 
         def hooks_side_effect(hook_type, **kwargs):
             if (
@@ -487,7 +496,7 @@ class TestAutoProcess:
         with (
             patch(
                 "wichy.root_agent.root_agent.call",
-                side_effect=[turn, summary, inner],
+                return_value=_summary_response("Summary of the session."),
             ),
             patch(
                 "wichy.root_agent.root_agent.HookExecutor.run_context_hooks",
@@ -512,10 +521,11 @@ class TestAutoProcess:
             compaction_strategy="summary_only",
             post_compaction_auto_process=True,
         )
-        outer = _turn_response("Answer.", 2000)
-        outer_summary = _summary_response("Outer summary.")
-        inner = _turn_response("Inner answer.", 2000)
-        inner_summary = _summary_response("Inner summary.")
+        turn_calls = []
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", 2000), _turn_response("Inner answer.", 2000)],
+            turn_calls,
+        )
 
         hook_inputs = []
 
@@ -526,11 +536,23 @@ class TestAutoProcess:
                     return HookExecutionResult(modified_output="EDITED")
             return HookExecutionResult()
 
+        summary_queue = iter(
+            [
+                _summary_response("Outer summary."),
+                _summary_response("Inner summary."),
+            ]
+        )
+        summary_calls = []
+
+        def summary_side_effect(*args, **kwargs):
+            summary_calls.append(1)
+            return next(summary_queue)
+
         with (
             patch(
                 "wichy.root_agent.root_agent.call",
-                side_effect=[outer, outer_summary, inner, inner_summary],
-            ) as mock_call,
+                side_effect=summary_side_effect,
+            ),
             patch.object(
                 agent, "check_token_threshold", side_effect=[True] * 4
             ) as mock_threshold,
@@ -544,7 +566,8 @@ class TestAutoProcess:
             result = agent.process("Hello")
 
         built = agent.context.context
-        assert mock_call.call_count == 4
+        assert len(turn_calls) == 2
+        assert len(summary_calls) == 2
         assert mock_threshold.call_count == 2
         assert hook_inputs == ["Inner answer.", "Answer."]
         assert result == "EDITED"

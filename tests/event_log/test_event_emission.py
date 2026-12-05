@@ -10,6 +10,8 @@ from wichy.context.handler import ContextHandler, new_context
 from wichy.root_agent.root_agent import ContextResetStrategies, RootAgent
 from wichy.tools.base import BaseTool, ParametersModel
 
+from tests.root_agent._fakes import call_fn_factory
+
 
 class MockToolParameters(ParametersModel):
     """Parameters model for mock tool."""
@@ -28,7 +30,9 @@ class MockTool(BaseTool):
         return f"result: {kwargs.get('value')}"
 
 
-def _root_agent_with_context(context: ContextHandler) -> RootAgent:
+def _root_agent_with_context(
+    context: ContextHandler, llm_invoker_factory=None
+) -> RootAgent:
     return RootAgent(
         model_str="test/model",
         tools=[MockTool()],
@@ -36,6 +40,7 @@ def _root_agent_with_context(context: ContextHandler) -> RootAgent:
         name="test-agent",
         agent_has_first_initiative=False,
         print_info_lines=False,
+        llm_invoker_factory=llm_invoker_factory,
     )
 
 
@@ -56,25 +61,23 @@ class TestRootAgentProcessEvents:
 
     def test_process_emits_user_message_and_llm_events(self, temp_contexts_dir):
         ctx = new_context()
-        agent = _root_agent_with_context(ctx)
+        response = MagicMock()
+        response.message = MagicMock()
+        response.message.content = "hello"
+        response.message.finish_reason = "stop"
+        response.message.tool_calls = None
+        response.message.reasoning = None
+        response.usage = None
+        agent = _root_agent_with_context(
+            ctx, llm_invoker_factory=call_fn_factory(response)
+        )
 
         emitted = []
 
         def fake_emit(event_type: str, payload: dict) -> None:
             emitted.append((event_type, payload))
 
-        with (
-            patch.object(agent, "_emit_event", side_effect=fake_emit),
-            patch("wichy.root_agent.root_agent.call") as mock_call,
-        ):
-            response = MagicMock()
-            response.message = MagicMock()
-            response.message.content = "hello"
-            response.message.finish_reason = "stop"
-            response.message.tool_calls = None
-            response.message.reasoning = None
-            response.usage = None
-            mock_call.return_value = response
+        with patch.object(agent, "_emit_event", side_effect=fake_emit):
             agent.process("hi")
 
         types = [e[0] for e in emitted]
@@ -85,47 +88,46 @@ class TestRootAgentProcessEvents:
 
     def test_process_emits_tool_call_events(self, temp_contexts_dir):
         ctx = new_context()
-        agent = _root_agent_with_context(ctx)
+
+        first_response = MagicMock()
+        first_response.message = MagicMock()
+        first_response.message.content = ""
+        first_response.message.finish_reason = "tool_calls"
+        first_response.message.reasoning = None
+        first_response.message.tool_calls = [
+            MagicMock(
+                id="call_1",
+                function=MagicMock(name="mock_tool", arguments='{"value": "x"}'),
+                model_dump=lambda: {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "mock_tool",
+                        "arguments": '{"value": "x"}',
+                    },
+                },
+            )
+        ]
+        first_response.usage = None
+
+        final_response = MagicMock()
+        final_response.message = MagicMock()
+        final_response.message.content = "done"
+        final_response.message.finish_reason = "stop"
+        final_response.message.tool_calls = None
+        final_response.message.reasoning = None
+        final_response.usage = None
+
+        agent = _root_agent_with_context(
+            ctx, llm_invoker_factory=call_fn_factory([first_response, final_response])
+        )
 
         emitted = []
 
         def fake_emit(event_type: str, payload: dict) -> None:
             emitted.append((event_type, payload))
 
-        with (
-            patch.object(agent, "_emit_event", side_effect=fake_emit),
-            patch("wichy.root_agent.root_agent.call") as mock_call,
-        ):
-            first_response = MagicMock()
-            first_response.message = MagicMock()
-            first_response.message.content = ""
-            first_response.message.finish_reason = "tool_calls"
-            first_response.message.reasoning = None
-            first_response.message.tool_calls = [
-                MagicMock(
-                    id="call_1",
-                    function=MagicMock(name="mock_tool", arguments='{"value": "x"}'),
-                    model_dump=lambda: {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {
-                            "name": "mock_tool",
-                            "arguments": '{"value": "x"}',
-                        },
-                    },
-                )
-            ]
-            first_response.usage = None
-
-            final_response = MagicMock()
-            final_response.message = MagicMock()
-            final_response.message.content = "done"
-            final_response.message.finish_reason = "stop"
-            final_response.message.tool_calls = None
-            final_response.message.reasoning = None
-            final_response.usage = None
-
-            mock_call.side_effect = [first_response, final_response]
+        with patch.object(agent, "_emit_event", side_effect=fake_emit):
             agent.process("run tool")
 
         types = [e[0] for e in emitted]

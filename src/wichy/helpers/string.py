@@ -1,3 +1,6 @@
+from typing import Any, Dict, List
+
+
 def remove_tagged_content(text, tags):
     """
     Remove content between start and end tags from a string.
@@ -48,7 +51,7 @@ UNWANTED_TAGS = [
 ]
 
 
-def strip_thinking_content(content: str | None) -> str:
+def strip_thinking_content(content: str | List[Dict[str, Any]] | None) -> str:
     """Strip unwanted reasoning tags from a model response.
 
     ``None`` flows through, because ``RootAgent.process`` legitimately returns
@@ -56,7 +59,7 @@ def strip_thinking_content(content: str | None) -> str:
     """
     if content is None:
         return ""
-    return str(remove_tagged_content(content, UNWANTED_TAGS)).strip()
+    return str(remove_tagged_content(str(content), UNWANTED_TAGS)).strip()
 
 
 def truncate_to_len(text: str, new_len=50, suffix="...(truncated)") -> str:

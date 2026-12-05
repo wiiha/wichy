@@ -25,6 +25,7 @@ from wichy.constants import ROLE_ASSISTANT
 from wichy.context.handler import context_from_file
 from wichy.llm_backend import Message
 from wichy.root_agent.root_agent import RootAgent
+
 from wichy.tools.notes.busy import install_busy_observer, uninstall_busy_observer
 from wichy.tools.notes.state import (
     clear_agent_changes,
@@ -46,6 +47,8 @@ from wichy.tools.notes.state import (
     set_agent_busy,
     set_doc_version,
 )
+
+from tests.root_agent._fakes import fake_invoker_factory
 
 
 @pytest.fixture(autouse=True)
@@ -226,12 +229,13 @@ def _fresh_context(tmp_path: Path):
     return context_from_file(str(ctx_path))
 
 
-def _make_agent(tmp_path: Path) -> RootAgent:
+def _make_agent(tmp_path: Path, **kwargs) -> RootAgent:
     return RootAgent(
         model_str="test-model",
         tools=[],
         context=_fresh_context(tmp_path),
         print_info_lines=False,
+        **kwargs,
     )
 
 
@@ -243,17 +247,19 @@ class TestBusyAcrossRealTurn:
 
     def test_busy_during_the_llm_call_and_clear_after(self, tmp_path):
         install_busy_observer()
-        agent = _make_agent(tmp_path)
         seen = []
 
-        def record_busy(*args, **kwargs):
+        def record_busy(_agent):
             seen.append(is_agent_busy())
             return _make_response()
+
+        agent = _make_agent(
+            tmp_path, llm_invoker_factory=fake_invoker_factory(record_busy)
+        )
 
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch("wichy.root_agent.root_agent.call", side_effect=record_busy),
         ):
             assert is_agent_busy() is False
             agent.process("hello")
@@ -268,7 +274,9 @@ class TestBusyAcrossRealTurn:
         response is appended. Sampling there distinguishes the two.
         """
         install_busy_observer()
-        agent = _make_agent(tmp_path)
+        agent = _make_agent(
+            tmp_path, llm_invoker_factory=fake_invoker_factory(_make_response())
+        )
         seen = []
         real_append = agent.context.append
 
@@ -279,10 +287,8 @@ class TestBusyAcrossRealTurn:
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent.context, "append", side_effect=append_watching),
         ):
-            mock_call.return_value = _make_response()
             agent.process("hello")
 
         assert len(seen) == 2, f"expected the user and assistant appends, saw {seen}"
@@ -296,20 +302,19 @@ class TestBusyAcrossRealTurn:
         flag, so it would not gate the fix at all.
         """
         install_busy_observer()
-        agent = _make_agent(tmp_path)
         seen = []
 
-        def raise_while_busy(*args, **kwargs):
+        def raise_while_busy(_agent):
             seen.append(is_agent_busy())
             raise RuntimeError("backend exploded")
+
+        agent = _make_agent(
+            tmp_path, llm_invoker_factory=fake_invoker_factory(raise_while_busy)
+        )
 
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch(
-                "wichy.root_agent.root_agent.call",
-                side_effect=raise_while_busy,
-            ),
         ):
             assert is_agent_busy() is False
             with pytest.raises(RuntimeError):
@@ -321,17 +326,19 @@ class TestBusyAcrossRealTurn:
     def test_second_turn_also_sets_busy(self, tmp_path):
         """The flag must not be one-shot: turn two must light up too."""
         install_busy_observer()
-        agent = _make_agent(tmp_path)
         seen = []
 
-        def record_busy(*args, **kwargs):
+        def record_busy(_agent):
             seen.append(is_agent_busy())
             return _make_response()
+
+        agent = _make_agent(
+            tmp_path, llm_invoker_factory=fake_invoker_factory(record_busy)
+        )
 
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch("wichy.root_agent.root_agent.call", side_effect=record_busy),
         ):
             agent.process("first")
             agent.process("second")
@@ -776,17 +783,19 @@ class TestTheObserverCanBeReinstalled:
         uninstall_busy_observer()
         install_busy_observer()
 
-        agent = _make_agent(tmp_path)
         seen = []
 
-        def record_busy(*args, **kwargs):
+        def record_busy(_agent):
             seen.append(is_agent_busy())
             return _make_response()
+
+        agent = _make_agent(
+            tmp_path, llm_invoker_factory=fake_invoker_factory(record_busy)
+        )
 
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch("wichy.root_agent.root_agent.call", side_effect=record_busy),
         ):
             agent.process("hello")
 
@@ -805,11 +814,13 @@ class TestTheObserverCanBeReinstalled:
         """
         seen = []
 
-        def record_busy(*args, **kwargs):
+        def record_busy(_agent):
             seen.append(is_agent_busy())
             return _make_response()
 
-        agent = _make_agent(tmp_path)
+        agent = _make_agent(
+            tmp_path, llm_invoker_factory=fake_invoker_factory(record_busy)
+        )
 
         # install -> clear -> install: the module still thinks it is installed,
         # so the second install registers nothing and the turn is invisible.
@@ -819,7 +830,6 @@ class TestTheObserverCanBeReinstalled:
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch("wichy.root_agent.root_agent.call", side_effect=record_busy),
         ):
             agent.process("hello")
         assert seen == [False], "a plain clear unexpectedly re-armed the observer"
@@ -831,7 +841,6 @@ class TestTheObserverCanBeReinstalled:
         with (
             patch("wichy.root_agent.root_agent.console.log"),
             patch("wichy.root_agent.root_agent.user_console.print"),
-            patch("wichy.root_agent.root_agent.call", side_effect=record_busy),
         ):
             agent.process("hello")
         assert seen == [True], "uninstall then install did not re-arm the observer"

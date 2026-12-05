@@ -17,6 +17,8 @@ from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.task import TaskAgent
 from wichy.tools.task.base import TaskAgentDefinitionBase
 
+from tests.root_agent._fakes import call_fn_factory
+
 
 class _FakeContext:
     def __init__(self, session_id="sess-1", custom_suffix=""):
@@ -317,9 +319,9 @@ def _llm_events(agent):
 
 def test_primary_failure_emits_exactly_one_failed_no_completed():
     agent = _root_agent()
-    with patch("wichy.root_agent.root_agent.call", side_effect=RuntimeError("down")):
-        with pytest.raises(RuntimeError, match="down"):
-            agent.process("hello")
+    agent._llm_invoker_factory = call_fn_factory(RuntimeError("down"))
+    with pytest.raises(RuntimeError, match="down"):
+        agent.process("hello")
     assert _llm_events(agent).count("llm_call_failed") == 1
     assert "llm_call_completed" not in _llm_events(agent)
 
@@ -331,16 +333,16 @@ def test_success_emits_no_failed():
     response.message.tool_calls = None
     response.message.reasoning = None
     response.usage = None
-    with patch("wichy.root_agent.root_agent.call", return_value=response):
-        agent.process("hello")
+    agent._llm_invoker_factory = call_fn_factory(response)
+    agent.process("hello")
     assert "llm_call_failed" not in _llm_events(agent)
 
 
 def test_failed_payload_shape_and_truncation():
     agent = _root_agent()
-    with patch("wichy.root_agent.root_agent.call", side_effect=RuntimeError("e" * 900)):
-        with pytest.raises(RuntimeError):
-            agent.process("hello")
+    agent._llm_invoker_factory = call_fn_factory(RuntimeError("e" * 900))
+    with pytest.raises(RuntimeError):
+        agent.process("hello")
     payload = [p for t, p in agent.emitted if t == "llm_call_failed"][0]
     assert payload["error_type"] == "RuntimeError"
     assert len(payload["error_message"]) <= 500
@@ -359,8 +361,8 @@ def test_multimodal_fixed_emits_no_failed_then_completed():
     response.message.reasoning = None
     response.usage = None
     exc = LLMBackendMultimodalNotSupported("no images")
-    with patch("wichy.root_agent.root_agent.call", side_effect=[exc, response]):
-        agent.process("hello")
+    agent._llm_invoker_factory = call_fn_factory([exc, response])
+    agent.process("hello")
     events = _llm_events(agent)
     assert "llm_call_failed" not in events
     assert events.count("llm_call_completed") == 1
@@ -370,11 +372,9 @@ def test_multimodal_retry_real_failure_is_not_an_llm_call_failure():
     agent = _root_agent()
     agent._fix_multimodal_context = lambda: True
     exc = LLMBackendMultimodalNotSupported("no images")
-    with patch(
-        "wichy.root_agent.root_agent.call", side_effect=[exc, ValueError("again")]
-    ):
-        with pytest.raises(ValueError, match="again"):
-            agent.process("hello")
+    agent._llm_invoker_factory = call_fn_factory([exc, ValueError("again")])
+    with pytest.raises(ValueError, match="again"):
+        agent.process("hello")
     assert "llm_call_failed" not in _llm_events(agent)
 
 
@@ -382,9 +382,9 @@ def test_multimodal_unfixable_emits_no_failed():
     agent = _root_agent()
     agent._fix_multimodal_context = lambda: False
     exc = LLMBackendMultimodalNotSupported("no images")
-    with patch("wichy.root_agent.root_agent.call", side_effect=exc):
-        with pytest.raises(LLMBackendMultimodalNotSupported):
-            agent.process("hello")
+    agent._llm_invoker_factory = call_fn_factory(exc)
+    with pytest.raises(LLMBackendMultimodalNotSupported):
+        agent.process("hello")
     assert "llm_call_failed" not in _llm_events(agent)
 
 

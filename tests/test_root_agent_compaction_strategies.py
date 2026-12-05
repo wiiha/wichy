@@ -19,6 +19,8 @@ from wichy.root_agent.root_agent import (
 )
 from wichy.tools.base import BaseTool, ParametersModel
 
+from tests.root_agent._fakes import fake_invoker_factory
+
 
 class MockToolParameters(ParametersModel):
     """Parameters model for mock tool."""
@@ -163,18 +165,18 @@ class TestStage2Plumbing:
         mock_emit.assert_not_called()
 
     def test_in_flight_reply_plumbed_to_site2_not_site1(self):
-        agent, _ = _make_agent(self.messages, auto_compact_threshold=1000)
-        response = _mock_llm_response("Answer.", prompt_tokens=2000)
+        agent, _ = _make_agent(
+            self.messages,
+            auto_compact_threshold=1000,
+            llm_invoker_factory=fake_invoker_factory(
+                [_mock_llm_response("Answer.", 2000)]
+            ),
+        )
 
-        with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
-            patch.object(agent, "_auto_compact_context") as mock_auto,
-        ):
-            mock_call.return_value = response
+        with patch.object(agent, "_auto_compact_context") as mock_auto:
             result = agent.process("Hello")
 
         assert result == "Answer."
-        assert mock_call.call_count == 1
         assert mock_auto.call_count == 1
         assert mock_auto.call_args_list[0].kwargs.get("in_flight_reply") is None
 
@@ -332,15 +334,11 @@ class TestStage3KeepTail:
         agent.compaction_keep_tail_items = 10
         response = _turn_response("Answer.", prompt_tokens=2000, completion_tokens=100)
 
-        summary_calls = []
-
-        def call_side_effect(*args, **kwargs):
-            if not summary_calls:
-                summary_calls.append(True)
-                return response
-            return _summary_response("Summary of the session.", 100)
-
-        with patch("wichy.root_agent.root_agent.call", side_effect=call_side_effect):
+        agent._llm_invoker_factory = fake_invoker_factory([response])
+        with patch(
+            "wichy.root_agent.root_agent.call",
+            return_value=_summary_response("Summary of the session.", 100),
+        ):
             agent._process_turn("Hello")
 
         built = agent.context.context
@@ -629,6 +627,9 @@ class TestStage5EventsHooksRetarget:
         self, entries: list[dict[str, Any]], modified: str = "EDITED"
     ) -> tuple[RootAgent, Any, str | None]:
         agent, ctx = _mk_agent(list(entries))
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", prompt_tokens=10)]
+        )
 
         def hooks_side_effect(
             hook_type: HookType, **kwargs: Any
@@ -638,10 +639,6 @@ class TestStage5EventsHooksRetarget:
             return HookExecutionResult()
 
         with (
-            patch(
-                "wichy.root_agent.root_agent.call",
-                return_value=_turn_response("Answer.", prompt_tokens=10),
-            ),
             patch(
                 "wichy.root_agent.root_agent.HookExecutor.run_context_hooks",
                 side_effect=hooks_side_effect,
@@ -673,6 +670,9 @@ class TestStage5EventsHooksRetarget:
             {"role": "user", "content": "steer"},
         ]
         agent, ctx = _mk_agent(list(entries))
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", prompt_tokens=10)]
+        )
 
         def hooks_side_effect(
             hook_type: HookType, **kwargs: Any
@@ -682,10 +682,6 @@ class TestStage5EventsHooksRetarget:
             return HookExecutionResult()
 
         with (
-            patch(
-                "wichy.root_agent.root_agent.call",
-                return_value=_turn_response("Answer.", prompt_tokens=10),
-            ),
             patch(
                 "wichy.root_agent.root_agent.HookExecutor.run_context_hooks",
                 side_effect=hooks_side_effect,
@@ -721,6 +717,9 @@ class TestStage5EventsHooksRetarget:
             {"role": "user", "content": "hello"},
         ]
         agent, ctx = _mk_agent(list(entries))
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [_turn_response("Answer.", prompt_tokens=10)]
+        )
 
         def hooks_side_effect(
             hook_type: HookType, **kwargs: Any
@@ -730,10 +729,6 @@ class TestStage5EventsHooksRetarget:
             return HookExecutionResult()
 
         with (
-            patch(
-                "wichy.root_agent.root_agent.call",
-                return_value=_turn_response("Answer.", prompt_tokens=10),
-            ),
             patch(
                 "wichy.root_agent.root_agent.HookExecutor.run_context_hooks",
                 side_effect=hooks_side_effect,

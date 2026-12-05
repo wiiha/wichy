@@ -4,8 +4,12 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+import wichy.root_agent.root_agent as _root_agent_module
+
 from wichy.root_agent.root_agent import ContextResetStrategies, RootAgent
 from wichy.tools.base import BaseTool, ParametersModel
+
+from tests.root_agent._fakes import fake_invoker_factory
 
 
 class MockToolParameters(ParametersModel):
@@ -153,15 +157,18 @@ class TestProcessWithAutoCompaction:
         self.mock_context.delete = MagicMock()
         self.mock_context.drop = MagicMock()
 
-        # Initialize the agent with the mocked context and low auto_compact_threshold
+        self.root_agent = self._build_agent()
+
+    def _build_agent(self, llm_invoker_factory=None):
         tools = [MockTool()]
-        self.root_agent = RootAgent(
+        return RootAgent(
             model_str="ollama/test",
             tools=tools,
             context=self.mock_context,
             name="test-agent",
             agent_has_first_initiative=False,
-            auto_compact_threshold=1000,  # Low threshold to trigger compaction
+            auto_compact_threshold=1000,
+            llm_invoker_factory=llm_invoker_factory,
         )
 
     def _create_mock_llm_response(
@@ -194,24 +201,22 @@ class TestProcessWithAutoCompaction:
             prompt_tokens=2000,  # Exceeds threshold of 1000
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            # The main call from process()
-            mock_call.return_value = main_response
+        self.root_agent = self._build_agent(fake_invoker_factory([main_response]))
 
-            # Mock compact_context entirely so it doesn't make additional LLM calls
-            with patch.object(self.root_agent, "compact_context") as mock_compact:
-                result = self.root_agent.process("Hello")
+        # Mock compact_context entirely so it doesn't make additional LLM calls
+        with patch.object(self.root_agent, "compact_context") as mock_compact:
+            result = self.root_agent.process("Hello")
 
-                # Verify the main process call returned something
-                assert result is not None
+            # Verify the main process call returned something
+            assert result is not None
 
-                # Verify compact_context was called exactly twice:
-                # 1. After first LLM call threshold check (line 256-257)
-                # 2. After final token threshold check (line 297-298)
-                assert mock_compact.call_count == 1, (
-                    f"Expected compact_context to be called exactly once, "
-                    f"but it was called {mock_compact.call_count} times"
-                )
+            # Verify compact_context was called exactly twice:
+            # 1. After first LLM call threshold check (line 256-257)
+            # 2. After final token threshold check (line 297-298)
+            assert mock_compact.call_count == 1, (
+                f"Expected compact_context to be called exactly once, "
+                f"but it was called {mock_compact.call_count} times"
+            )
 
     def test_process_counter_holds_reapplied_usage_after_auto_compaction(self):
         """Test that current_prompt_tokens is reset to 0 after auto-compaction."""
@@ -221,19 +226,18 @@ class TestProcessWithAutoCompaction:
             prompt_tokens=2000,
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = main_response
+        self.root_agent = self._build_agent(fake_invoker_factory([main_response]))
 
-            # Mock compact_context entirely
-            with patch.object(self.root_agent, "compact_context"):
-                # Initial token count
-                self.root_agent.current_prompt_tokens = 0
+        # Mock compact_context entirely
+        with patch.object(self.root_agent, "compact_context"):
+            # Initial token count
+            self.root_agent.current_prompt_tokens = 0
 
-                self.root_agent.process("Hello")
+            self.root_agent.process("Hello")
 
-                # After process() with auto-compaction, tokens should be reset to 0
-                # (reset by _auto_compact_context)
-                assert self.root_agent.current_prompt_tokens == 2000
+            # After process() with auto-compaction, tokens should be reset to 0
+            # (reset by _auto_compact_context)
+            assert self.root_agent.current_prompt_tokens == 2000
 
     def test_process_context_append_was_called(self):
         """Test that context.append was called with user message and assistant response.
@@ -250,42 +254,41 @@ class TestProcessWithAutoCompaction:
             prompt_tokens=200,  # Below threshold of 1000
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = main_response
+        self.root_agent = self._build_agent(fake_invoker_factory([main_response]))
 
-            # Don't patch compact_context - it should NOT be called (tokens below threshold)
-            self.root_agent.process("Hello")
+        # Don't patch compact_context - it should NOT be called (tokens below threshold)
+        self.root_agent.process("Hello")
 
-            # Verify exactly 2 append calls (user message + assistant response)
-            assert self.mock_context.append.call_count == 2, (
-                f"Expected context.append to be called exactly 2 times "
-                f"(user message + assistant response), but was called "
-                f"{self.mock_context.append.call_count} times"
-            )
+        # Verify exactly 2 append calls (user message + assistant response)
+        assert self.mock_context.append.call_count == 2, (
+            f"Expected context.append to be called exactly 2 times "
+            f"(user message + assistant response), but was called "
+            f"{self.mock_context.append.call_count} times"
+        )
 
-            # Verify the exact roles and content of what was appended
-            first_call_args = self.mock_context.append.call_args_list[0][0][0]
-            second_call_args = self.mock_context.append.call_args_list[1][0][0]
+        # Verify the exact roles and content of what was appended
+        first_call_args = self.mock_context.append.call_args_list[0][0][0]
+        second_call_args = self.mock_context.append.call_args_list[1][0][0]
 
-            # First append should be the user message (line 218 in process())
-            assert (
-                first_call_args["role"] == "user"
-            ), f"First append should have role='user', got role='{first_call_args['role']}'"
-            assert (
-                first_call_args["content"] == "Hello"
-            ), f"First append should have content='Hello', got content='{first_call_args['content']}'"
+        # First append should be the user message (line 218 in process())
+        assert (
+            first_call_args["role"] == "user"
+        ), f"First append should have role='user', got role='{first_call_args['role']}'"
+        assert (
+            first_call_args["content"] == "Hello"
+        ), f"First append should have content='Hello', got content='{first_call_args['content']}'"
 
-            # Second append should be the assistant response (lines 292-294 in process())
-            assert (
-                second_call_args["role"] == "assistant"
-            ), f"Second append should have role='assistant', got role='{second_call_args['role']}'"
-            assert second_call_args["content"] == assistant_content, (
-                f"Second append should have content='{assistant_content}', "
-                f"got content='{second_call_args['content']}'"
-            )
+        # Second append should be the assistant response (lines 292-294 in process())
+        assert (
+            second_call_args["role"] == "assistant"
+        ), f"Second append should have role='assistant', got role='{second_call_args['role']}'"
+        assert second_call_args["content"] == assistant_content, (
+            f"Second append should have content='{assistant_content}', "
+            f"got content='{second_call_args['content']}'"
+        )
 
-            # Verify compact_context was NOT called (tokens 200 < threshold 1000)
-            self.mock_context.compact_context.assert_not_called()
+        # Verify compact_context was NOT called (tokens 200 < threshold 1000)
+        self.mock_context.compact_context.assert_not_called()
 
     def test_process_no_compaction_when_below_threshold(self):
         """Test that no compaction occurs when tokens are below threshold."""
@@ -295,23 +298,20 @@ class TestProcessWithAutoCompaction:
             prompt_tokens=500,
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = response
+        self.root_agent = self._build_agent(fake_invoker_factory([response]))
 
-            with (
-                patch.object(
-                    self.root_agent, "_auto_compact_context"
-                ) as mock_auto_compact,
-                patch.object(self.root_agent, "compact_context") as mock_compact,
-            ):
-                result = self.root_agent.process("Hello")
+        with (
+            patch.object(self.root_agent, "_auto_compact_context") as mock_auto_compact,
+            patch.object(self.root_agent, "compact_context") as mock_compact,
+        ):
+            result = self.root_agent.process("Hello")
 
-                # Verify process still works
-                assert result is not None
+            # Verify process still works
+            assert result is not None
 
-                # Verify auto_compact was NOT called (tokens below threshold)
-                mock_auto_compact.assert_not_called()
-                mock_compact.assert_not_called()
+            # Verify auto_compact was NOT called (tokens below threshold)
+            mock_auto_compact.assert_not_called()
+            mock_compact.assert_not_called()
 
     def test_process_with_tool_calls_still_triggers_compaction(self):
         """Test that auto-compaction still triggers even when response has tool_calls."""
@@ -334,25 +334,26 @@ class TestProcessWithAutoCompaction:
             prompt_tokens=2000,
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.side_effect = [main_response, tool_result_response]
+        self.root_agent = self._build_agent(
+            fake_invoker_factory([main_response, tool_result_response])
+        )
 
-            with patch.object(self.root_agent, "compact_context") as mock_compact:
-                result = self.root_agent.process("Hello")
+        with patch.object(self.root_agent, "compact_context") as mock_compact:
+            result = self.root_agent.process("Hello")
 
-                # Verify process completed
-                assert result is not None
+            # Verify process completed
+            assert result is not None
 
-                # Auto-compaction should be triggered exactly twice:
-                # 1. After first LLM call (line 256-257), before tool handling loop
-                #    - tokens=2000 exceeds threshold=1000
-                # 2. After final threshold check (line 297-298), after tool loop ends
-                #    - tokens still 2000 (no _update_token_counts in the while loop)
-                #    - threshold still exceeded
-                assert mock_compact.call_count == 1, (
-                    f"Expected compact_context to be called exactly once, "
-                    f"but it was called {mock_compact.call_count} times"
-                )
+            # Auto-compaction should be triggered exactly twice:
+            # 1. After first LLM call (line 256-257), before tool handling loop
+            #    - tokens=2000 exceeds threshold=1000
+            # 2. After final threshold check (line 297-298), after tool loop ends
+            #    - tokens still 2000 (no _update_token_counts in the while loop)
+            #    - threshold still exceeded
+            assert mock_compact.call_count == 1, (
+                f"Expected compact_context to be called exactly once, "
+                f"but it was called {mock_compact.call_count} times"
+            )
 
 
 class TestCompactContext:
@@ -600,7 +601,7 @@ class TestReasoningPersistence:
 
     def test_reasoning_appended_to_context(self):
         """When assistant response has reasoning, it is appended to context."""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import MagicMock
         from wichy.root_agent.root_agent import RootAgent
         from wichy.tools.base import BaseTool, ParametersModel
 
@@ -638,9 +639,8 @@ class TestReasoningPersistence:
             prompt_tokens=200,
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = main_response
-            agent.process("Hello")
+        agent._llm_invoker_factory = fake_invoker_factory([main_response])
+        agent.process("Hello")
 
         # Find assistant append calls (there may be 2: user + assistant)
         assistant_calls = [
@@ -653,7 +653,7 @@ class TestReasoningPersistence:
 
     def test_reasoning_not_present_when_none(self):
         """When assistant response has no reasoning, key should not appear."""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import MagicMock
         from wichy.root_agent.root_agent import RootAgent
         from wichy.tools.base import BaseTool, ParametersModel
 
@@ -691,9 +691,8 @@ class TestReasoningPersistence:
             prompt_tokens=200,
         )
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.return_value = main_response
-            agent.process("Hello")
+        agent._llm_invoker_factory = fake_invoker_factory([main_response])
+        agent.process("Hello")
 
         assistant_calls = [
             call[0][0]
@@ -707,7 +706,7 @@ class TestReasoningPersistence:
 class TestTurnFlags:
     """Tests for the per-turn compaction flags."""
 
-    def _make_agent(self, messages):
+    def _make_agent(self, messages, llm_invoker_factory=None):
         mock_context = MagicMock()
         mock_context.return_value = messages
         mock_context.context = messages
@@ -724,6 +723,7 @@ class TestTurnFlags:
             context=mock_context,
             name="test-agent",
             agent_has_first_initiative=False,
+            llm_invoker_factory=llm_invoker_factory,
         )
         return agent
 
@@ -741,7 +741,7 @@ class TestTurnFlags:
         mock_response.message = Mock()
         mock_response.message.content = "A summary."
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
+        with patch.object(_root_agent_module, "call") as mock_call:
             mock_call.return_value = mock_response
             agent.compact_context()
 
@@ -753,10 +753,9 @@ class TestTurnFlags:
         messages = [{"role": "system", "content": "You are a helpful assistant."}]
         agent = self._make_agent(messages)
 
-        with patch("wichy.root_agent.root_agent.call") as mock_call:
-            mock_call.side_effect = Exception("boom")
-            with pytest.raises(Exception):
-                agent.process("Hello")
+        agent._llm_invoker_factory = fake_invoker_factory([Exception("boom")])
+        with pytest.raises(Exception):
+            agent.process("Hello")
 
         assert agent._compacted_this_turn is False
         assert agent._pending_compaction is False
@@ -829,13 +828,14 @@ class TestSite1Deferral:
             pending_seen.append(agent._pending_compaction)
             return False
 
+        calls = []
+        agent._llm_invoker_factory = fake_invoker_factory([response], calls)
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent, "_auto_compact_context") as mock_auto_compact,
             patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
             patch.object(agent, "check_token_threshold", side_effect=[True, False]),
         ):
-            mock_call.return_value = response
             agent.process("Hello")
 
         assert pending_seen == [True]
@@ -844,7 +844,7 @@ class TestSite1Deferral:
             mock_auto_compact.call_args.kwargs["in_flight_reply"]["content"]
             == "I will use a tool."
         )
-        assert mock_call.call_count == 1
+        assert len(calls) == 1
         assert self._has_warning(messages)
 
     def test_site1_final_answer_crossing_compacts_immediately(self):
@@ -853,15 +853,12 @@ class TestSite1Deferral:
         agent = self._make_agent(messages)
         response = self._mock_response("Here is the answer.", 2000)
 
-        with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
-            patch.object(agent, "_auto_compact_context") as mock_auto_compact,
-        ):
-            mock_call.return_value = response
+        agent._llm_invoker_factory = fake_invoker_factory([response])
+
+        with patch.object(agent, "_auto_compact_context") as mock_auto_compact:
             agent.process("Hello")
 
         assert mock_auto_compact.call_count == 1
-        assert mock_call.call_count == 1
         assert not self._has_warning(messages)
 
     def test_site1_warning_precedes_assistant_tool_call_append(self):
@@ -878,12 +875,12 @@ class TestSite1Deferral:
             )
             return False
 
+        agent._llm_invoker_factory = fake_invoker_factory([response])
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent, "_auto_compact_context"),
             patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
         ):
-            mock_call.return_value = response
             agent.process("Hello")
 
         warning_index = next(
@@ -910,13 +907,13 @@ class TestSite1Deferral:
         def fake_handle_tools(tools, resp):
             return False
 
+        agent._llm_invoker_factory = fake_invoker_factory([response])
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent, "_auto_compact_context"),
             patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
             patch("wichy.root_agent.root_agent.user_console") as mock_console,
         ):
-            mock_call.return_value = response
             agent.process("Hello")
 
         printed = " ".join(str(call) for call in mock_console.print.call_args_list)
@@ -982,15 +979,17 @@ class TestSite2PendingExecution:
         )
         final_response = self._mock_response("Here is the answer.", 500)
 
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [tool_response, final_response]
+        )
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent, "_auto_compact_context") as mock_auto_compact,
             patch.object(agent, "handle_tools", side_effect=[True, False]),
             patch.object(
                 agent, "check_token_threshold", side_effect=[True, False, False]
             ),
         ):
-            mock_call.side_effect = [tool_response, final_response]
             agent.process("Hello")
 
         assert mock_auto_compact.call_count == 1
@@ -1004,12 +1003,12 @@ class TestSite2PendingExecution:
         agent = self._make_agent(messages)
         response = self._mock_response("Here is the answer.", 500)
 
+        agent._llm_invoker_factory = fake_invoker_factory([response])
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent, "_auto_compact_context") as mock_auto_compact,
             patch.object(agent, "check_token_threshold", side_effect=[False, True]),
         ):
-            mock_call.return_value = response
             agent.process("Hello")
 
         assert mock_auto_compact.call_count == 1
@@ -1023,15 +1022,17 @@ class TestSite2PendingExecution:
         )
         final_response = self._mock_response("Here is the answer.", 500)
 
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [tool_response, final_response]
+        )
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
             patch.object(agent, "_auto_compact_context") as mock_auto_compact,
             patch.object(agent, "handle_tools", side_effect=[True, False]),
             patch.object(agent, "check_token_threshold", side_effect=[True, False]),
             patch("wichy.root_agent.root_agent.console") as mock_console,
         ):
             mock_auto_compact.side_effect = Exception("boom")
-            mock_call.side_effect = [tool_response, final_response]
             agent.process("Hello")
 
         assert mock_auto_compact.call_count == 1
@@ -1063,7 +1064,7 @@ class TestSite2PendingExecution:
         new_ctx.start_watching = Mock(side_effect=RuntimeError("watch boom"))
 
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(_root_agent_module, "call") as mock_call,
             patch(
                 "wichy.root_agent.root_agent.new_context",
                 side_effect=[scratch, new_ctx],
@@ -1122,7 +1123,7 @@ class TestSite2PendingExecution:
         new_ctx.context = []
 
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(_root_agent_module, "call") as mock_call,
             patch(
                 "wichy.root_agent.root_agent.new_context",
                 side_effect=[scratch, new_ctx],
@@ -1147,15 +1148,18 @@ class TestSite2PendingExecution:
         summary_response.message.content = "A summary."
         summary_response.usage = {"completion_tokens": 10}
 
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [tool_response, final_response]
+        )
+
         with (
-            patch("wichy.root_agent.root_agent.call") as mock_call,
+            patch.object(_root_agent_module, "call", return_value=summary_response),
             patch.object(agent, "handle_tools", side_effect=[True, False]),
             patch.object(
                 agent, "check_token_threshold", side_effect=[True, False, False]
             ),
             patch.object(agent, "_emit_event") as mock_emit,
         ):
-            mock_call.side_effect = [tool_response, final_response, summary_response]
             agent.process("Hello")
 
         compact_events = [

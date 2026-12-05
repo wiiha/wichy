@@ -140,6 +140,7 @@ class AgentCore(ABC):
         """Initialize base attributes. Subclasses must call super().__init__()."""
         # Set by subclasses
         self.model_str: str = ""
+        self.current_prompt_tokens: int = 0
         self.tools: List = []  # List[BaseTool] at runtime
 
         # Assigned by subclasses before any turn runs.
@@ -286,6 +287,16 @@ class AgentCore(ABC):
         if custom_suffix:
             return str(custom_suffix)
         return "root"
+
+    def _update_token_counts(self, usage: dict[str, Any] | None) -> None:
+        """
+        Update token counts from usage information.
+
+        Args:
+            usage: Dictionary containing token usage information
+        """
+        if usage:
+            self.current_prompt_tokens = usage.get("prompt_tokens", 0)
 
     # -------------------------------------------------------------------------
     # Logging methods - subclasses override for different console behavior

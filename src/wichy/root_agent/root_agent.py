@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from rich.markdown import Markdown
 
@@ -15,7 +15,6 @@ from wichy.hooks.context_access import set_active_context as hooks_set_active_co
 from wichy.hooks.executor import HookExecutor
 from wichy.hooks.types import HookType
 from wichy.llm_backend import (
-    LLMBackendMultimodalNotSupported,
     Message,
     call,
     called_tool,
@@ -25,6 +24,7 @@ from wichy.root_agent.compaction import (
     copy_entry,
     select_keep_tail_tail,
 )
+from wichy.root_agent.llm_invoker import LlmInvoker
 from wichy.tools import get_tool_definitions
 from wichy.tools.base import BaseTool
 
@@ -76,8 +76,12 @@ class RootAgent(AgentCore):
         post_compaction_message: str = POST_COMPACTION_NUDGE_DEFAULT,
         post_compaction_auto_process: bool = False,
         print_info_lines: bool = True,
+        llm_invoker_factory: Optional[
+            Callable[["AgentCore", Sequence[Dict[str, Any]]], "LlmInvoker"]
+        ] = None,
     ):
         super().__init__()
+        self._llm_invoker_factory = llm_invoker_factory
         if context is not None:
             self.context = context
         else:
@@ -132,7 +136,6 @@ class RootAgent(AgentCore):
         self.compaction_keep_tail_items: int = compaction_keep_tail_items
         self._post_compaction_message: str = post_compaction_message
         self._post_compaction_auto_process: bool = post_compaction_auto_process
-        self.current_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
 
@@ -230,16 +233,6 @@ class RootAgent(AgentCore):
     # RootAgent-specific methods
     # -------------------------------------------------------------------------
 
-    def _update_token_counts(self, usage: dict[str, Any] | None) -> None:
-        """
-        Update token counts from usage information.
-
-        Args:
-            usage: Dictionary containing token usage information
-        """
-        if usage:
-            self.current_prompt_tokens = usage.get("prompt_tokens", 0)
-
     def check_token_threshold(self) -> bool:
         """
         Check if current token count exceeds auto_compact_threshold.
@@ -278,7 +271,7 @@ class RootAgent(AgentCore):
             in_flight_reply=in_flight_reply,
         )
 
-    def process(self, line: str) -> str | None:
+    def process(self, line: str) -> str | List[Dict[str, Any]] | None:
         # Generic turn framing: notify observers that a turn is starting, and
         # guarantee an end notification whatever the outcome. The finally is
         # the point -- an error path must still close the turn, or anything
@@ -292,7 +285,7 @@ class RootAgent(AgentCore):
         finally:
             self._current_user_line = None
 
-    def _process_turn(self, line: str) -> str | None:
+    def _process_turn(self, line: str) -> str | List[Dict[str, Any]] | None:
         self._compacted_this_turn = False
         self._pending_compaction = False
         self._nudge_due = False
@@ -334,7 +327,9 @@ class RootAgent(AgentCore):
             self._reply_index = saved_reply_index
             self._reply_context = saved_reply_context
 
-    def _process_turn_inner(self, line: str, *, nudge_turn: bool = False) -> str | None:
+    def _process_turn_inner(
+        self, line: str, *, nudge_turn: bool = False
+    ) -> str | List[Dict[str, Any]] | None:
         HookExecutor.run_context_hooks(
             HookType.PRE_USER_MESSAGE,
             agent=self,
@@ -351,53 +346,9 @@ class RootAgent(AgentCore):
         if not nudge_turn:
             self.context.append({"role": ROLE_USER, "content": line})
         tool_defs = get_tool_definitions(self.tools)
+        invoker = (self._llm_invoker_factory or LlmInvoker)(self, tool_defs)
 
-        self._emit_event(
-            "llm_call_started",
-            {
-                "model_str": self.model_str,
-                "message_count": len(self.context.context),
-                "tool_count": len(tool_defs),
-            },
-        )
-        try:
-            response = call(
-                context=self.context(tick=True),
-                tool_defs=tool_defs,
-                model_str=self.model_str,
-            )
-        except LLMBackendMultimodalNotSupported as e:
-            # Try to fix the context by replacing multimodal content with text
-            console.log(f"[yellow]Multimodal not supported: {e.message}[/yellow]")
-            console.log("[yellow]Attempting to fix context...[/yellow]")
-
-            if self._fix_multimodal_context():
-                console.log("[yellow]Fixed context, retrying...[/yellow]")
-                # Retry with fixed context
-                response = call(
-                    context=self.context(tick=True),
-                    tool_defs=tool_defs,
-                    model_str=self.model_str,
-                )
-            else:
-                # No multimodal content found, re-raise
-                raise
-        except Exception as e:
-            self._emit_llm_call_failed(e, len(self.context.context), len(tool_defs))
-            raise
-
-        # Update token counts
-        self._update_token_counts(response.usage)
-        self._emit_event(
-            "llm_call_completed",
-            {
-                "model_str": self.model_str,
-                "finish_reason": response.message.finish_reason,
-                "has_tool_calls": bool(getattr(response.message, "tool_calls", None)),
-                "has_reasoning": bool(getattr(response.message, "reasoning", None)),
-                "usage": response.usage,
-            },
-        )
+        response = invoker()
         # Log token usage after first LLM call
         if response.usage:
             self.context.add_log(
@@ -424,50 +375,7 @@ class RootAgent(AgentCore):
                 self._compacted_this_turn = True
                 self._nudge_due = True
         while self.handle_tools(self.tools, response.message):
-            self._emit_event(
-                "llm_call_started",
-                {
-                    "model_str": self.model_str,
-                    "message_count": len(self.context.context),
-                    "tool_count": len(tool_defs),
-                },
-            )
-            try:
-                response = call(
-                    context=self.context(tick=True),
-                    tool_defs=tool_defs,
-                    model_str=self.model_str,
-                )
-            except LLMBackendMultimodalNotSupported as e:
-                # Handle multimodal error during tool loop
-                console.log(f"[yellow]Multimodal not supported: {e.message}[/yellow]")
-                console.log("[yellow]Attempting to fix context...[/yellow]")
-
-                if self._fix_multimodal_context():
-                    console.log("[yellow]Fixed context, retrying...[/yellow]")
-                    response = call(
-                        context=self.context(tick=True),
-                        tool_defs=tool_defs,
-                        model_str=self.model_str,
-                    )
-                else:
-                    raise
-            except Exception as e:
-                self._emit_llm_call_failed(e, len(self.context.context), len(tool_defs))
-                raise
-            self._update_token_counts(response.usage)
-            self._emit_event(
-                "llm_call_completed",
-                {
-                    "model_str": self.model_str,
-                    "finish_reason": response.message.finish_reason,
-                    "has_tool_calls": bool(
-                        getattr(response.message, "tool_calls", None)
-                    ),
-                    "has_reasoning": bool(getattr(response.message, "reasoning", None)),
-                    "usage": response.usage,
-                },
-            )
+            response = invoker()
 
         # Log token usage before final assistant response
         if response.usage:
@@ -542,8 +450,7 @@ class RootAgent(AgentCore):
             usage=response.usage,
         )
 
-        # content may be str, a multimodal part list, or None.
-        final_content: str | None = response.message.content
+        final_content: str | List[Dict[str, Any]] | None = response.message.content
         if hook_result.modified_output is not None:
             final_content = str(hook_result.modified_output)
             reasoning_kw = {}
