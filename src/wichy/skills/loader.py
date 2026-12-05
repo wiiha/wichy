@@ -17,6 +17,18 @@ logger = logging.getLogger(__name__)
 # Default skills bundled with the package
 DEFAULT_SKILLS_DIR = Path(__file__).parent / "default"
 
+# Accepted filenames for a skill's markdown file, in priority order.
+SKILL_MARKDOWN_FILENAMES = ("skill.md", "SKILL.md")
+
+
+def find_skill_markdown(skill_dir: Path) -> Path | None:
+    """Return the skill's markdown file, or None if neither name is present."""
+    for filename in SKILL_MARKDOWN_FILENAMES:
+        candidate = skill_dir / filename
+        if candidate.exists():
+            return candidate
+    return None
+
 
 class SkillLoader:
     """Discovers and loads skills from the skills directories."""
@@ -171,7 +183,7 @@ class SkillLoader:
                 continue
 
             # Verify the skill is usable after copy.
-            if not (target_skill_dir / "skill.md").exists():
+            if find_skill_markdown(target_skill_dir) is None:
                 logger.error(
                     "Installed default skill %s is missing skill.md",
                     default_skill_dir.name,
@@ -187,10 +199,10 @@ class SkillLoader:
     def load_skill_from_dir(self, skill_dir: Path) -> Skill | None:
         """Load a skill from its directory."""
         skill_name = skill_dir.name
-        markdown_path = skill_dir / "skill.md"
+        markdown_path = find_skill_markdown(skill_dir)
 
-        if not markdown_path.exists():
-            # Skip directories without skill.md
+        if markdown_path is None:
+            # Skip directories without a skill markdown file
             return None
 
         # Read markdown content
