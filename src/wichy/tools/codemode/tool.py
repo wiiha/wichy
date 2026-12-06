@@ -68,7 +68,8 @@ class CodeModeTool(BaseTool):
     description = (
         "Run one JavaScript async function that can call this agent's tools. "
         "Use tools.<name>(args) or tools.call(name, args); text() and "
-        "console.log() collect output."
+        "console.log() collect output. Tip: Object.keys(tools) lists the "
+        "callable tools."
     )
     description_long = (
         "Execute a single JavaScript script in an isolated subprocess and return "
@@ -82,7 +83,17 @@ class CodeModeTool(BaseTool):
         "Only tools that allow script access appear in the table. There is no "
         "require, filesystem, network, process, or timers; only `tools`, `text`, "
         "and `console.log` exist. A nested tool error resolves as its own string; "
-        "an unknown tool rejects the Promise."
+        "an unknown tool rejects the Promise.\n\n"
+        "Tips:\n"
+        "- Not sure which tools exist? Call `Object.keys(tools)` first to list "
+        "the callable names before writing the rest of the script.\n"
+        "- `call` is always present as a generic dispatcher. Use "
+        '`await tools.call("name", {...})` for any tool, including names with '
+        "hyphens that cannot be a `tools.<name>` identifier.\n"
+        "- A name missing from `Object.keys(tools)` is not script-callable: "
+        "`tools.call` rejects and `tools.<name>` is not a function. Do not guess "
+        "names -- inspect the keys first.\n"
+        "- `tools` is frozen: you cannot add or override entries."
     )
     parameters_model = CodeModeParameters
     enable_result_offload = True

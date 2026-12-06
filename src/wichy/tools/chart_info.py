@@ -13,6 +13,7 @@ from typing import Any, Optional
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 
@@ -54,6 +55,7 @@ class ChartInfoTool(BaseTool):
         "- With chart_type: returns full details including field types, example config, and styling options.\n"
         "Always call this before generate_chart if you're unsure how to configure a chart."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = ChartInfoParameters
     needs_verification_in_api: bool = False
 

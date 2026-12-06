@@ -6,6 +6,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 
@@ -75,6 +76,7 @@ class TodoTool(BaseTool):
         "Manage todo tasks with create, update, complete, view, list, and in_progress actions. "
         + "Todo lists are not shared between agents."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = TodoParameters
     description_long = """
 Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.

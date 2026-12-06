@@ -4,6 +4,7 @@ from typing import Any, Optional
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 
@@ -23,6 +24,7 @@ class ListFilesParameters(ParametersModel):
 class ListFilesTool(BaseTool):
     name = "list_files"
     description = "List files in a directory"
+    codemode = CodeModeAccess.YES
     parameters_model = ListFilesParameters
     needs_verification_in_api: bool = False
 

@@ -4,6 +4,7 @@ from ddgs import DDGS  # ref: https://pypi.org/project/ddgs/
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 
@@ -45,6 +46,7 @@ IMPORTANT - Use the correct year in search queries:
 - If today's date is 2026-01-02. You MUST use this year when searching for recent information, documentation, or current events.
 - Example: If the user asks for "latest React docs", search for "React documentation 2026", NOT "React documentation 2025"
 """
+    codemode = CodeModeAccess.YES
     parameters_model = WebSearchParameters
     needs_verification_in_api: bool = False
 

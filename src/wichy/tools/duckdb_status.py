@@ -3,6 +3,7 @@
 from typing import Any
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.duckdb_manager import DuckDBManager
 
 
@@ -25,6 +26,7 @@ class DuckDBStatusTool(BaseTool):
 - Useful for debugging and understanding session state
 - Run before complex analysis to verify data is loaded
 """
+    codemode = CodeModeAccess.YES
     parameters_model = DuckDBStatusParameters
 
     def execute(self, *args: Any, **kwargs: Any) -> str:

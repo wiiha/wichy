@@ -6,6 +6,7 @@ from typing import Any, Optional
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 # Supported image MIME types for multimodal LLM APIs
@@ -79,6 +80,7 @@ Multimodal Support (images):
 - Supported formats: JPEG, PNG, GIF, WebP
 - Use this when the user wants to show an image to a vision-capable LLM"""
     enable_result_offload = True
+    codemode = CodeModeAccess.YES
     parameters_model = ReadFileParameters
     needs_verification_in_api: bool = False
 

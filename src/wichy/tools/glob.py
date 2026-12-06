@@ -7,6 +7,7 @@ from typing import Any, List, Optional
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 
@@ -53,6 +54,7 @@ class GlobTool(BaseTool):
 - You can call multiple tools in a single response. It is always better to speculatively perform multiple searches in parallel if they are potentially useful.
 - Automatically excludes common virtual environment directories (venv, .venv, env, .env) by default
 """
+    codemode = CodeModeAccess.YES
     parameters_model = GlobParameters
     needs_verification_in_api: bool = False
 

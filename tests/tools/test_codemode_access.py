@@ -218,14 +218,14 @@ def test_mcp_proxy_default_yes():
     assert MCPToolProxy.codemode is CodeModeAccess.YES
 
 
-def test_native_tools_unchanged():
+def test_native_tool_access_split():
     from wichy.tools.codemode.access import CodeModeAccess
 
-    # spot-check a few native tools are NO (do not assert every class)
+    # spot-check the access split (do not assert every class)
     from wichy.tools.read_file import ReadFileTool
     from wichy.tools.bash import BashTool
 
-    assert ReadFileTool.codemode is CodeModeAccess.NO
+    assert ReadFileTool.codemode is CodeModeAccess.YES
     assert BashTool.codemode is CodeModeAccess.NO
 
 

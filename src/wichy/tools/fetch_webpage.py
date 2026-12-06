@@ -11,6 +11,7 @@ from pydantic import Field, field_validator, model_validator
 
 from wichy.helpers.browser import browser_manager
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 # Type aliases for parameter validation
@@ -87,6 +88,7 @@ class FetchWebPageTool(BaseTool):
     name = "web_fetch"
     description = "Fetch a webpage and return its text content as markdown."
     enable_result_offload = True
+    codemode = CodeModeAccess.YES
     parameters_model = FetchWebPageParameters
     needs_verification_in_api: bool = False
 

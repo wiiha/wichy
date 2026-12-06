@@ -233,3 +233,51 @@ def test_nested_large_result_not_offloaded():
     assert sb.received[-1].ok is True
     assert sb.received[-1].value == big
     assert "[RESULT_OFFLOADED]" not in sb.received[-1].value
+
+
+def test_unknown_tool_call_rejects_and_named_identifier_is_not_callable():
+    """Matches the tip: tools.call rejects, tools.<missing> is not a function."""
+    tool = CodeModeTool()
+    prev = set_final_tools(tool_set(SimpleEchoTool()))
+    try:
+        out = tool.execute(
+            code=(
+                "text(JSON.stringify(Object.keys(tools)));"
+                "text(String(Object.isFrozen(tools)));"
+                'try { await tools.call("nope", {}); }'
+                'catch (e) { text("call-reject"); }'
+                "try { await tools.missing({}); }"
+                'catch (e) { text("id-type:" + e.name); }'
+            )
+        )
+    finally:
+        restore_final_tools(prev)
+    assert '"echo"' in out and '"call"' in out
+    assert "true" in out
+    assert "call-reject" in out
+    assert "id-type:TypeError" in out
+
+
+def test_enabled_native_tools_are_script_callable():
+    """Tier-1/2 native tools are YES; note/write/exec tools stay NO or absent."""
+    from wichy.tools.codemode.access import CodeModeAccess
+    from wichy.tool_manager import ToolManager
+
+    tools = {t.name: t for t in ToolManager().instantiate_all()}
+    enabled = {
+        "glob",
+        "read_file",
+        "search_in_files",
+        "list_files",
+        "duckdb_schema",
+        "duckdb_status",
+        "duckdb_query",
+        "chart_info",
+        "web_search",
+        "web_fetch",
+        "todo",
+    }
+    for name in enabled:
+        assert tools[name].codemode is CodeModeAccess.YES, name
+    for name in ("bash", "write_file", "read_note", "task", "ask_user_question"):
+        assert tools[name].codemode is CodeModeAccess.NO, name
