@@ -13,6 +13,7 @@ import json
 from pydantic import Field, create_model
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from .client import MCPClient
 
 
@@ -35,6 +36,7 @@ class MCPToolProxy(BaseTool):
     description = "MCP tool"
     description_long = None
     enable_result_offload = False
+    codemode = CodeModeAccess.YES
 
     def __init__(
         self,

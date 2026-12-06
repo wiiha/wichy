@@ -43,6 +43,9 @@ from wichy.slash_commands import SlashCommandChecker, slash_completer
 from wichy.tool_manager import ToolManager, _matches_tool_patterns
 from wichy.tools import human_verification
 from wichy.tools.base import console_tool_result
+from wichy.tools.codemode.tool import (
+    warn_unreachable_only_tools as warn_codemode_only_tools,
+)
 from wichy.tools.notes import set_scratchpad_slug
 from wichy.tools.task import console_task_agents
 from wichy.helpers.shutdown import shutdown_requested
@@ -145,16 +148,18 @@ def initialize_tools(tool_manager, selected_ra, args):
     """Determine and create tools based on CLI args and agent description."""
     if args.tools:
         # CLI --tools flag takes highest priority
-        return tool_manager.create_tools(allowed=args.tools, excluded=args.not_tools)
+        tools = tool_manager.create_tools(allowed=args.tools, excluded=args.not_tools)
     elif "tools" in selected_ra.props and selected_ra.props["tools"]:
         # Agent-desc tools property (middle priority)
         agent_desc_tools = selected_ra.props["tools"]
-        return tool_manager.create_tools(
+        tools = tool_manager.create_tools(
             allowed=agent_desc_tools, excluded=args.not_tools
         )
     else:
         # All tools (default)
-        return tool_manager.create_tools(allowed="", excluded=args.not_tools)
+        tools = tool_manager.create_tools(allowed="", excluded=args.not_tools)
+    warn_codemode_only_tools(tools)
+    return tools
 
 
 def setup_console_logging(args):

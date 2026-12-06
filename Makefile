@@ -1,4 +1,4 @@
-.PHONY: help install test test-verbose test-e2e build build-wheel build-sdist clean clean-all run-server server check-manifest lint format typecheck check dev validate pipx-install pipx-reinstall pipx-uninstall docker-build docker-run docker-clean
+.PHONY: help install test test-verbose test-e2e test-codemode-real build build-wheel build-sdist clean clean-all run-server server check-manifest lint format typecheck check dev validate pipx-install pipx-reinstall pipx-uninstall docker-build docker-run docker-clean
 
 .DELETE_ON_ERROR:
 
@@ -63,6 +63,11 @@ test-verbose:
 test-e2e:
 	@echo "Running browser tests (needs: playwright install chromium)..."
 	$(VENV_ACTIVATE) pytest tests/e2e/ -o addopts= -m e2e
+
+test-codemode-real:
+	@echo "Installing quickjs pin, then running the real-backend Code Mode tests..."
+	$(VENV_ACTIVATE) pip install "quickjs==1.19.4"
+	$(VENV_ACTIVATE) WICHY_CODEMODE_REAL=1 pytest tests/tools/ -o addopts= -k codemode -m "not e2e"
 
 # Build package (sequential: clean first, then wheel, then sdist)
 build: clean

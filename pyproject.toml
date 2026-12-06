@@ -80,6 +80,9 @@ dependencies = [
     "numpy>=1.24.0",
     "scipy>=1.10.0",
     "pillow>=10.0.0",
+    # Code Mode engine. Lazy-imported; a disabled install never loads it.
+    # No aarch64 wheel exists, so ARM installs need a C toolchain.
+    "quickjs==1.19.4",
 ]
 
 [project.optional-dependencies]
@@ -127,4 +130,9 @@ ignore_missing_imports = false
 # scipy ships no inline type stubs; used for gaussian_kde in the
 # distribution renderer (with a histogram fallback at runtime)
 module = "scipy.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# quickjs ships no inline type stubs.
+module = "quickjs.*"
 ignore_missing_imports = true

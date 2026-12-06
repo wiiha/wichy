@@ -13,6 +13,7 @@ from wichy.console import user_console
 from wichy.constants import HIDE_FROM_LLM_PREFIX
 from wichy.hooks.executor import HookExecutor
 from wichy.tools import kill_registry
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error, format_tool_killed
 from wichy.tools.registry import ToolMeta
 
@@ -58,6 +59,28 @@ class BaseTool(ABC, metaclass=ToolMeta):
     # flag. A tool opts out by setting this to False when it is safe to run
     # unattended. Unknown / dynamically loaded tools inherit True.
     needs_verification_in_api: bool = True
+
+    #: Whether a Code Mode script may call this tool. NO hides it from scripts;
+    #: YES exposes it; ONLY exposes it to scripts and hides it from the model.
+    codemode: CodeModeAccess = CodeModeAccess.NO
+
+    @classmethod
+    def is_available(cls) -> bool:
+        """Whether this tool is created in the current configuration."""
+        return True
+
+    # Two separate rules that coincide today: visibility decides the tool list,
+    # direct-call eligibility is the dispatch backstop for a call the model was
+    # never shown. Kept apart so either can change without the other.
+    @classmethod
+    def is_visible_to_model(cls) -> bool:
+        """Whether this tool is declared to the model."""
+        return cls.codemode is not CodeModeAccess.ONLY
+
+    @classmethod
+    def is_direct_call_target(cls) -> bool:
+        """Whether the model may call this tool directly by name."""
+        return cls.codemode is not CodeModeAccess.ONLY
 
     @abstractmethod
     def execute(self, **kwargs) -> str:
@@ -121,6 +144,16 @@ class BaseTool(ABC, metaclass=ToolMeta):
                 "parameters": schema,
             },
         }
+
+    def _offload_input_args(self, final_args: Dict[str, Any]) -> Dict[str, Any]:
+        """Choose the args saved with this tool's offloaded result.
+
+        A large result is written to disk and replaced in the conversation by
+        a short reference; the stored record keeps the call's args so the
+        result can be traced later. Override to drop or mask any arg that must
+        not be written to disk, such as a script body or a secret.
+        """
+        return final_args
 
     def validate_and_execute(self, **kwargs) -> str:
         """Validate parameters and execute; never lets a kill exception escape.
@@ -332,7 +365,7 @@ class BaseTool(ABC, metaclass=ToolMeta):
                         res = result_or_ref(
                             result=res,
                             tool_name=self.name,
-                            input_args=final_args,
+                            input_args=self._offload_input_args(final_args),
                             model_str=kwargs.get("model_str"),  # May be None
                             enable_offload=self.enable_result_offload,
                             can_query_results=kwargs.get(

@@ -37,7 +37,7 @@ class ToolManager:
         Returns:
             List of instantiated tools sorted alphabetically by name.
         """
-        tools = [tool() for tool in self.all_tools]
+        tools = [tool() for tool in self.all_tools if tool.is_available()]
         tools.sort(key=lambda t: t.name)
         return tools
 

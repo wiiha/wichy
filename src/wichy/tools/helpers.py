@@ -10,5 +10,7 @@ if TYPE_CHECKING:
 
 
 def get_tool_definitions(tools: Iterable[BaseTool]) -> list[dict[str, Any]]:
-    """Convert a list of tools to function definitions."""
-    return [tool.to_function_definition() for tool in tools]
+    """Convert tools to function definitions, dropping script-only tools."""
+    return [
+        tool.to_function_definition() for tool in tools if tool.is_visible_to_model()
+    ]

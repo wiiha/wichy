@@ -9,6 +9,8 @@ from wichy.tools.chart_info import ChartInfoTool
 from wichy.tools.ask_user_question import AskUserQuestionTool
 from wichy.tools.base import BaseTool
 from wichy.tools.bash import BashTool
+from wichy.tools.codemode.access import CodeModeAccess
+from wichy.tools.codemode.tool import CodeModeTool
 from wichy.tools.duckdb_load import DuckDBLoadTool
 from wichy.tools.duckdb_persist import DuckDBLoadDBTool, DuckDBPersistTool
 from wichy.tools.duckdb_query import DuckDBQueryTool
@@ -79,6 +81,8 @@ __all__ = [
     "ChartInfoTool",
     "AskUserQuestionTool",
     "BashTool",
+    "CodeModeAccess",
+    "CodeModeTool",
     "DuckDBLoadTool",
     "DuckDBLoadDBTool",
     "DuckDBPersistTool",

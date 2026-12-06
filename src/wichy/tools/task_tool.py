@@ -185,8 +185,15 @@ assistant: "I'm going to use the Task tool to launch the greeting-responder agen
         if not agent_def:
             return format_error(f"task has no subagent_type named {subagent_type}")
 
-        # Get all tools from registry, excluding TaskAgentTool to prevent infinite recursion
-        native_tools = [t for t in get_all_tools() if t is not TaskAgentTool]
+        # Get all tools from registry, excluding TaskAgentTool (infinite
+        # recursion) and CodeModeTool (task agents never get codemode).
+        from wichy.tools.codemode.tool import CodeModeTool
+
+        native_tools = [
+            t
+            for t in get_all_tools()
+            if t is not TaskAgentTool and t is not CodeModeTool
+        ]
         tools: list[type[BaseTool] | BaseTool | Callable[[], BaseTool]] = list(
             native_tools
         )

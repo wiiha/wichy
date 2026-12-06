@@ -341,6 +341,8 @@ class AgentCore(ABC):
         Returns:
             Tuple of (tool_result_message, multimodal_content_parts or None)
         """
+        from wichy.tools.codemode.access import final_tools_scope
+
         # Sentinel: distinguishes "no matching tool found" from a tool that
         # legitimately returns None. A tool returning None is a valid result
         # and must not be overwritten with a "not found" error message.
@@ -376,107 +378,116 @@ class AgentCore(ABC):
         args["_agent_id"] = self.agent_id
 
         start_time = time.monotonic()
-        try:
-            target: Optional["BaseTool"] = None
-            case_matches: List["BaseTool"] = []
-            for tool in tools:
-                if name == tool.name:
-                    target = tool
-                    break
-                if tool.name.lower() == name.lower():
-                    case_matches.append(tool)
+        with final_tools_scope(tools):
+            try:
+                target: Optional["BaseTool"] = None
+                case_matches: List["BaseTool"] = []
+                for tool in tools:
+                    if name == tool.name:
+                        target = tool
+                        break
+                    if tool.name.lower() == name.lower():
+                        case_matches.append(tool)
 
-            if target is None and len(case_matches) == 1:
-                target = case_matches[0]
+                if target is not None and not target.is_direct_call_target():
+                    target = None
+                case_matches = [t for t in case_matches if t.is_direct_call_target()]
+                if target is None and len(case_matches) == 1:
+                    target = case_matches[0]
+                ambiguous = (
+                    case_matches if target is None and len(case_matches) > 1 else []
+                )
 
-            ambiguous = case_matches if target is None and len(case_matches) > 1 else []
+                if target is not None:
+                    result = target.validate_and_execute(**args)
 
-            if target is not None:
-                result = target.validate_and_execute(**args)
+                # Kill event from the executing thread's finalize handoff. The
+                # record is already popped, so this cannot be an id lookup.
+                from wichy.tools.kill_registry import (
+                    last_call_kill_reason,
+                    last_call_was_killed,
+                )
 
-            # Kill event from the executing thread's finalize handoff. The
-            # record is already popped, so this cannot be an id lookup.
-            from wichy.tools.kill_registry import (
-                last_call_kill_reason,
-                last_call_was_killed,
-            )
+                if last_call_was_killed():
+                    self._emit_event(
+                        "tool_call_killed",
+                        {
+                            "tool_name": name,
+                            "tool_call_id": tool_call_id,
+                            "reason": last_call_kill_reason(),
+                            "agent_id": self.agent_id,
+                        },
+                    )
 
-            if last_call_was_killed():
+                if result is _NOT_FOUND:
+                    if ambiguous:
+                        candidates = ", ".join('"' + t.name + '"' for t in ambiguous)
+                        result = (
+                            'There is no tool called "'
+                            + name
+                            + '": it matches multiple tools by case: '
+                            + candidates
+                            + "."
+                        )
+                    elif tools:
+                        available = ", ".join(
+                            t.name for t in tools if t.is_visible_to_model()
+                        )
+                        result = (
+                            'There is no tool called "'
+                            + name
+                            + '". Available tools: '
+                            + available
+                            + "."
+                        )
+                    else:
+                        result = (
+                            'There is no tool called "'
+                            + name
+                            + '". Available tools: (none).'
+                        )
+
+                # A tool may legitimately return None; coerce to empty string so
+                # the downstream LLM API (which requires string content) is happy.
+                if result is None:
+                    result = ""
+
+                # The sentinel and None case above guarantee a string by here.
+                result_str: str = str(result)
+
+                # Check for multimodal content in tool result
+                display_content, multimodal_parts = extract_multimodal_content(
+                    result_str
+                )
+                duration_ms = int((time.monotonic() - start_time) * 1000)
+
                 self._emit_event(
-                    "tool_call_killed",
+                    "tool_call_completed",
                     {
                         "tool_name": name,
-                        "tool_call_id": tool_call_id,
-                        "reason": last_call_kill_reason(),
-                        "agent_id": self.agent_id,
+                        "tool_call_id": item.id,
+                        "execution_time_ms": duration_ms,
+                        "result_char_count": len(str(display_content)),
                     },
                 )
 
-            if result is _NOT_FOUND:
-                if ambiguous:
-                    candidates = ", ".join('"' + t.name + '"' for t in ambiguous)
-                    result = (
-                        'There is no tool called "'
-                        + name
-                        + '": it matches multiple tools by case: '
-                        + candidates
-                        + "."
-                    )
-                elif tools:
-                    available = ", ".join(t.name for t in tools)
-                    result = (
-                        'There is no tool called "'
-                        + name
-                        + '". Available tools: '
-                        + available
-                        + "."
-                    )
-                else:
-                    result = (
-                        'There is no tool called "'
-                        + name
-                        + '". Available tools: (none).'
-                    )
-
-            # A tool may legitimately return None; coerce to empty string so
-            # the downstream LLM API (which requires string content) is happy.
-            if result is None:
-                result = ""
-
-            # The sentinel and None case above guarantee a string by here.
-            result_str: str = str(result)
-
-            # Check for multimodal content in tool result
-            display_content, multimodal_parts = extract_multimodal_content(result_str)
-            duration_ms = int((time.monotonic() - start_time) * 1000)
-
-            self._emit_event(
-                "tool_call_completed",
-                {
-                    "tool_name": name,
+                tool_message = {
+                    "role": ROLE_TOOL,
                     "tool_call_id": item.id,
-                    "execution_time_ms": duration_ms,
-                    "result_char_count": len(str(display_content)),
-                },
-            )
-
-            tool_message = {
-                "role": ROLE_TOOL,
-                "tool_call_id": item.id,
-                "content": display_content,
-            }
-            return tool_message, multimodal_parts
-        except Exception as e:
-            self._emit_event(
-                "tool_call_failed",
-                {
-                    "tool_name": name,
-                    "tool_call_id": item.id,
-                    "error_type": type(e).__name__,
-                    "error_message": str(e)[:500],
-                },
-            )
-            raise
+                    "content": display_content,
+                }
+                return tool_message, multimodal_parts
+            except Exception as e:
+                self._emit_event(
+                    "tool_call_failed",
+                    {
+                        "tool_name": name,
+                        "tool_call_id": item.id,
+                        "error_type": type(e).__name__,
+                        "error_message": str(e)[:500],
+                    },
+                )
+                raise
 
     # -------------------------------------------------------------------------
     # Shared tool handling logic

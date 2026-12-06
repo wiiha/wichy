@@ -12,6 +12,7 @@ from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.registry import get_all_tools
 from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
 from wichy.tools.task_tool import TaskAgentTool
+from wichy.tools.codemode.tool import CodeModeTool
 import wichy.tools.task.base as task_base
 
 
@@ -125,7 +126,9 @@ def test_native_only_definition_injects_no_proxies(
 
     _execute(monkeypatch, _definition("native-only", tools=["echo"]))
 
-    assert captured[0] == [t for t in get_all_tools() if t is not TaskAgentTool]
+    assert captured[0] == [
+        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
+    ]
 
 
 def test_opt_in_via_tools_injects_only_matching_proxies(
@@ -249,7 +252,9 @@ def test_empty_manager_pool_is_exactly_registry_minus_task_tool(
 
     _execute(monkeypatch, _definition("parity", tools=["render_*"]))
 
-    expected = [t for t in get_all_tools() if t is not TaskAgentTool]
+    expected = [
+        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
+    ]
     assert len(captured[0]) == len(expected)
     assert all(a is b for a, b in zip(captured[0], expected))
 
@@ -289,7 +294,9 @@ def test_fully_absent_tool_fields_inject_no_proxies(
 
     _execute(monkeypatch, _definition("absent-fields"))
 
-    assert captured[0] == [t for t in get_all_tools() if t is not TaskAgentTool]
+    assert captured[0] == [
+        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
+    ]
 
 
 def test_native_only_not_tools_injects_no_proxies(
@@ -386,5 +393,7 @@ def test_manager_failure_falls_back_to_native_tools(
     result = _execute(monkeypatch, _definition("mcp-unavailable", tools=["render_*"]))
 
     assert result == "done"
-    assert captured[0] == [t for t in get_all_tools() if t is not TaskAgentTool]
+    assert captured[0] == [
+        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
+    ]
     assert not any(isinstance(t, MCPToolProxy) for t in captured[0])
