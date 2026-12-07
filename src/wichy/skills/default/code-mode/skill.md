@@ -143,6 +143,25 @@ text(JSON.stringify({ tables, rows }));
   `tools.<missing>` is not a function (a `TypeError`). A failing nested
   tool returns its own error string.
 
+## Parallelism, Ordering, And Cancellation
+
+- **Bounded parallelism.** `Promise.all` runs at most `max_concurrent_calls`
+  nested calls at once. The default is 4. The value is clamped to 1..16. Set
+  it to 1 to run nested calls one at a time.
+- **Ordered values, interleaved side effects.** `Promise.all` returns results
+  in input order. The calls themselves run concurrently, so their side effects
+  (file writes, network requests, database changes) may interleave in any
+  order. Do not assume one call finishes before the next one starts.
+- **Unawaited calls are cancelled at script completion.** A call started
+  without `await` and still pending when the script ends is cancelled when the
+  script completes, and its result is discarded. Always await the calls you
+  need.
+- **Cancellation has a native-blocking limit.** Cancellation and timeout stop
+  the script and pending nested calls at the coordination layer. A nested tool
+  blocked inside a native call (for example a blocking read or a long
+  subprocess wait) may finish that work before it observes the cancellation.
+  Treat cancellation as best effort for such calls.
+
 ## Enabling It
 
 Code Mode is off by default. Enable it in project or user settings:
@@ -153,6 +172,7 @@ codemode:
   enabled: true
   # timeout_seconds: 120      # optional, clamped to 1..600
   # max_output_chars: 200000  # optional
+  # max_concurrent_calls: 4   # optional, clamped to 1..16
 ```
 
 The tool list is fixed when the agent starts. Restart the agent after you

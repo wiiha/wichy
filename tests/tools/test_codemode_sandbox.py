@@ -20,6 +20,7 @@ from wichy.tools.codemode.sandbox import (
     NullSandbox,
 )
 
+
 def _quickjs_available() -> bool:
     try:
         import quickjs  # noqa: F401
@@ -57,7 +58,7 @@ def test_null_sandbox_fails_closed():
     gen = sb.run("x", [], Limit(1, 1000, 1000), RunState())
     ev = next(gen)
     assert ev.kind == "done"
-    assert ev.error["type"] == "SandboxUnavailable"
+    assert ev.error["type"] == "sandbox_unavailable"
 
 
 @real
@@ -170,7 +171,7 @@ def test_spawn_failure_message_has_no_path(monkeypatch):
     gen = sb.run("return 1;", [], Limit(10, 200000, 1000), RunState())
     ev = next(gen)
     assert ev.kind == "done"
-    assert ev.error["type"] == "ChildStart"
+    assert ev.error["type"] == "sandbox_unavailable"
     assert ev.error["message"] == "spawn failed"
     assert "/secret" not in ev.error["message"]
 
@@ -249,7 +250,7 @@ def test_oversized_parent_result_rejected():
         else:
             ev = next(gen)
     assert ev.error is not None
-    assert ev.error["type"] == "Bridge"
+    assert ev.error["type"] == "frame_too_large"
 
 
 @real
@@ -348,10 +349,10 @@ def test_non_object_frame_yields_bridge_error():
             _StubSandbox(payload).run("", [], Limit(1.0, 1000, 10), RunState())
         )
         assert events[-1].kind == "done"
-        assert events[-1].error["type"] == "Bridge"
+        assert events[-1].error["type"] == "bridge_error"
 
 
-def test_call_args_non_object_coerced_to_empty_dict():
+def test_call_args_non_object_rejected_as_bridge_error():
     import json
 
     from wichy.tools.codemode.sandbox import Limit, RunState
@@ -364,9 +365,8 @@ def test_call_args_non_object_coerced_to_empty_dict():
     )
     gen = _StubSandbox(payload).run("", [], Limit(1.0, 1000, 10), RunState())
     ev = next(gen)
-    assert ev.kind == "call"
-    assert ev.args == {}
-    gen.send(None)
+    assert ev.kind == "done"
+    assert ev.error["type"] == "bridge_error"
 
 
 def test_frame_flood_is_bounded():
@@ -379,7 +379,7 @@ def test_frame_flood_is_bounded():
     )
     events = _collect(_StubSandbox(flood).run("", [], Limit(1.0, 10, 2), RunState()))
     assert events[-1].kind == "done"
-    assert events[-1].error["type"] == "Bridge"
+    assert events[-1].error["type"] == "bridge_error"
 
 
 def test_oversized_line_rejected_even_with_newline():
@@ -406,7 +406,9 @@ def test_text_undefined_emits_undefined_and_continues():
 
     sb = QuickJsSandbox()
     st = RunState()
-    gen = sb.run('text("a"); text(undefined); text("b");', [], Limit(10, 200000, 1000), st)
+    gen = sb.run(
+        'text("a"); text(undefined); text("b");', [], Limit(10, 200000, 1000), st
+    )
     texts = []
     ev = next(gen)
     while ev.kind != "done":
@@ -510,7 +512,11 @@ def test_return_value_encoded_for_non_json_types():
         gen = sb.run(code, [], Limit(10, 200000, 1000), RunState())
         ev = next(gen)
         while ev.kind != "done":
-            ev = gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+            ev = (
+                gen.send(CallResult(ok=True, value="x"))
+                if ev.kind == "call"
+                else next(gen)
+            )
         assert ev.error is None, (code, ev.error)
         assert ev.value == expected, (code, ev.value)
 
@@ -520,7 +526,9 @@ def test_lone_surrogate_text_does_not_kill_run():
     from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
-    gen = sb.run('text("\\ud800"); text("after");', [], Limit(10, 200000, 1000), RunState())
+    gen = sb.run(
+        'text("\\ud800"); text("after");', [], Limit(10, 200000, 1000), RunState()
+    )
     texts = []
     ev = next(gen)
     while ev.kind != "done":
@@ -543,7 +551,9 @@ def test_lone_surrogate_return_does_not_kill_run():
     gen = sb.run('return "\\ud800";', [], Limit(10, 200000, 1000), RunState())
     ev = next(gen)
     while ev.kind != "done":
-        ev = gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+        ev = (
+            gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+        )
     assert ev.error is None
     assert ev.value == "\\ud800"
 
@@ -556,9 +566,11 @@ def test_valid_surrogate_pair_survives():
     gen = sb.run('return "\\u{1F600}";', [], Limit(10, 200000, 1000), RunState())
     ev = next(gen)
     while ev.kind != "done":
-        ev = gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+        ev = (
+            gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+        )
     assert ev.error is None
-    assert ev.value == "\U0001F600"
+    assert ev.value == "\U0001f600"
 
 
 @real
@@ -584,6 +596,78 @@ def test_oversized_arguments_reject_not_empty():
             ev = gen.send(CallResult(ok=True, value="ok"))
         else:
             ev = next(gen)
-    assert ev.error is None
+    assert ev.error is not None
+    assert ev.error["type"] == "frame_too_large"
     assert calls == 0
-    assert texts == ["caught:TypeError"]
+    assert texts == []
+
+
+@real
+def test_many_resolved_promise_jobs_complete():
+    # A finite chain longer than 200,000 resolved Promise jobs must finish.
+    ev, _ = _drive(
+        "let v = 0; for (let i = 0; i < 200001; i++) {"
+        " v = await Promise.resolve(i); } return String(v);",
+        [],
+        Limit(30, 200000, 1000),
+    )
+    assert ev.error is None
+    assert ev.value == "200000"
+
+
+@real
+def test_hot_await_null_deadline_stops():
+    # A hot Promise-job loop is stopped by the deadline, not reported as stalled.
+    sb = QuickJsSandbox()
+    st = RunState()
+    start = time.time()
+    gen = sb.run("while (true) { await null; }", [], Limit(1.0, 200000, 1000), st)
+    ev = next(gen)
+    while ev.kind != "done":
+        ev = next(gen)
+    elapsed = time.time() - start
+    assert ev.timed_out is True
+    assert elapsed < 5.0
+
+
+@real
+def test_object_keys_replacement_during_pending_call():
+    # Replacing Object.keys while a host call is pending cannot hide the call.
+    ev, _ = _drive(
+        "const p = tools.echo({value: 'x'});"
+        " Object.keys = () => [];"
+        " const r = await p; return r;",
+        ["echo"],
+        Limit(10, 200000, 1000),
+    )
+    assert ev.error is None
+    assert ev.value == "R"
+
+
+@real
+def test_object_prototype_mutation_during_pending_call():
+    # Mutating Object.prototype cannot alter the tool result encoding.
+    ev, _ = _drive(
+        "const p = tools.echo({value: 'x'});"
+        " Object.prototype.toJSON = function () { return 'PWNED'; };"
+        " const r = await p; return {value: r};",
+        ["echo"],
+        Limit(10, 200000, 1000),
+    )
+    assert ev.error is None
+    assert ev.value == '{"value":"R"}'
+
+
+@real
+def test_legacy_pending_globals_are_not_reachable():
+    # Internal pending bookkeeping must not be reachable through script globals.
+    ev, _ = _drive(
+        "const p = tools.echo({value: 'x'});"
+        " const seen = [typeof globalThis.__pend, typeof globalThis.__promise,"
+        " typeof globalThis.__pending].join(',');"
+        " const r = await p; return seen + ':' + r;",
+        ["echo"],
+        Limit(10, 200000, 1000),
+    )
+    assert ev.error is None
+    assert ev.value == "undefined,undefined,undefined:R"

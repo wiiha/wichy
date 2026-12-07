@@ -13,6 +13,9 @@ child -> parent:
 
 parent -> child:
     {"type": "result", "id": str, "ok": bool, "payload": str?, "error": {...}?}
+
+The bridge is binary and one frame is one JSON object followed by a newline; the
+newline counts against the same 10 MiB limit in both directions.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from functools import partial
+import time
 from typing import Any, Callable
 
 # Mirrors CODEMODE_MAX_BRIDGE_BYTES in codemode/config.py; the child cannot import wichy.
@@ -28,81 +31,358 @@ _MAX_BRIDGE_BYTES = 10 * 1024 * 1024
 
 _IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 
-_PRELUDE = r"""
-globalThis.__pend = {};
-function __promise(id) {
-    return new Promise((res, rej) => { globalThis.__pend[id] = {res, rej}; });
-}
-"""
-
-# The body runs from `new Function`, so it cannot see this runner's locals or
-# the host callables. The outcome leaves through __host_done, never through a
-# global the script can write, so a script cannot forge its own result.
-_WRAP_HEAD = r"""
-globalThis.__run = function(src) {
+# One private closure owns all pending bookkeeping and the terminal outcome.
+# Python only keeps direct quickjs handles to the returned methods. The wrapper
+# captures the builtins it needs before the script runs, so replacing
+# Object.keys, Object.prototype.toJSON or the host globals cannot affect the
+# bridge's own serialization.
+_BOOTSTRAP = r"""
+globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
   "use strict";
-  const ht = globalThis.__host_text;
-  const hd = globalThis.__host_done;
-  const tools = Object.freeze(
-    Object.assign(Object.create(null), globalThis.__TOOLS_RAW || {})
+  const pending = new Map();
+  const PromiseCtor = Promise;
+  const stringify = JSON.stringify;
+  const parse = JSON.parse;
+  const mapGet = Map.prototype.get;
+  const mapSet = Map.prototype.set;
+  const mapDelete = Map.prototype.delete;
+  const mapForEach = Map.prototype.forEach;
+  const ErrorCtor = Error;
+  const TypeErrorCtor = TypeError;
+  const StringCtor = String;
+  const NumberCtor = Number;
+  const numberIsFinite = Number.isFinite;
+  const FunctionCtor = Function;
+  const ObjectCtor = Object;
+  const objectKeys = Object.keys;
+  const arrayIsArray = Array.isArray;
+  const SetCtor = Set;
+  const setAdd = Set.prototype.add;
+  const setHas = Set.prototype.has;
+  const setDelete = Set.prototype.delete;
+  const queuePush = Array.prototype.push;
+  const queueShift = Array.prototype.shift;
+  const stringReplace = String.prototype.replace;
+  const hostText = globalThis.__host_text;
+  const reflectApply = Reflect.apply;
+  const invoke = (fn, self, ...args) => reflectApply(fn, self, args);
+  const arrayMap = Array.prototype.map;
+  const arrayJoin = Array.prototype.join;
+  const tools = ObjectCtor.freeze(
+    ObjectCtor.assign(ObjectCtor.create(null), globalThis.__TOOLS_RAW || {})
   );
-  const san = (s) => s.replace(
+
+  let terminal = null;
+
+  const maxCalls = maxConcurrentCalls > 0 ? maxConcurrentCalls : 4;
+  let credits = maxCalls;
+  const queue = [];
+
+  const errorName = (e) => {
+    try { return (e && e.name) ? StringCtor(e.name) : "Error"; }
+    catch (_) { return "Error"; }
+  };
+  const errorMessage = (e) => {
+    try {
+      return (e && e.message !== undefined) ? StringCtor(e.message) : StringCtor(e);
+    } catch (_) {
+      return "Error";
+    }
+  };
+  const finish = (ok, value, hasValue, errType, errMsg) => {
+    terminal = {
+      ok: !!ok,
+      value: typeof value === "string" ? value : "",
+      hasValue: !!hasValue,
+      error: ok ? null : {
+        type: errType === undefined || errType === null ? "Error" : StringCtor(errType),
+        message: errMsg === undefined || errMsg === null ? "" : StringCtor(errMsg),
+      },
+    };
+  };
+
+  const sanitize = (s) => invoke(stringReplace,
+    s,
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
     (m) => "\\u" + m.charCodeAt(0).toString(16)
   );
+
+  // A JSON.stringify that never consults toJSON and never uses Object.keys
+  // after the script has had a chance to replace it.
+  const safeStringify = (root) => {
+    const seen = new SetCtor();
+    const walk = (x) => {
+      const t = typeof x;
+      if (t === "string") return stringify(x);
+      if (t === "number") return numberIsFinite(x) ? stringify(x) : "null";
+      if (t === "boolean") return x ? "true" : "false";
+      if (t === "bigint") {
+        throw new TypeErrorCtor("Do not know how to serialize a BigInt");
+      }
+      if (x === null) return "null";
+      if (t === "undefined" || t === "function" || t === "symbol") {
+        return undefined;
+      }
+      if (t === "object") {
+        if (invoke(setHas,seen, x)) {
+          throw new TypeErrorCtor("Converting circular structure to JSON");
+        }
+        invoke(setAdd,seen, x);
+        let out;
+        if (arrayIsArray(x)) {
+          let s = "";
+          const len = x.length;
+          for (let i = 0; i < len; i += 1) {
+            const item = walk(x[i]);
+            s += (i === 0 ? "" : ",") + (item === undefined ? "null" : item);
+          }
+          out = "[" + s + "]";
+        } else {
+          const keys = objectKeys(x);
+          let s = "";
+          let first = true;
+          for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i];
+            const item = walk(x[k]);
+            if (item === undefined) continue;
+            s += (first ? "" : ",") + stringify(k) + ":" + item;
+            first = false;
+          }
+          out = "{" + s + "}";
+        }
+        invoke(setDelete,seen, x);
+        return out;
+      }
+      return "null";
+    };
+    return walk(root);
+  };
+
   const enc = (v) => {
-    if (typeof v === "string") return san(v);
+    if (typeof v === "string") return sanitize(v);
     if (typeof v === "undefined") return "undefined";
     if (typeof v === "function") return "[function]";
-    if (typeof v === "number" && !Number.isFinite(v)) return String(v);
-    if (typeof v === "bigint") return String(v);
+    if (typeof v === "number" && !numberIsFinite(v)) return StringCtor(v);
+    if (typeof v === "bigint") return StringCtor(v);
     let s;
-    try { s = JSON.stringify(v); }
-    catch (e) { return "[unserialisable: " + ((e && e.message) || e) + "]"; }
-    return s === undefined ? san(String(v)) : san(s);
+    try {
+      s = safeStringify(v);
+    } catch (e) {
+      return "[unserialisable: " + errorMessage(e) + "]";
+    }
+    return s === undefined ? sanitize(StringCtor(v)) : sanitize(s);
   };
-  const text = (v) => ht(enc(v));
-  const console = { log: (...xs) => ht(xs.map(enc).join(" ")) };
+
+  const text = (v) => hostText(enc(v));
+  const console = { log: (...xs) => hostText(invoke(arrayJoin,invoke(arrayMap,xs,enc)," ")) };
+
+  // Remove every controller/host name from the script's global scope. The
+  // closure keeps the live references it captured above.
   delete globalThis.__TOOLS_RAW;
   delete globalThis.__host_text;
-  delete globalThis.__host_done;
   for (const k in globalThis) {
     if (k.startsWith("__tool_")) delete globalThis[k];
   }
-  let fn;
-  try {
-    fn = new Function("tools", "text", "console",
-      "return (async () => {\"use strict\";\n" + src + "\n})();");
-  } catch (e) {
-    hd(false, "", false, (e && e.name) ? String(e.name) : "Error",
-       (e && e.message !== undefined) ? String(e.message) : String(e));
-    return;
-  }
-  fn(tools, text, console).then(
-    (v) => {
-      const hv = (v !== undefined && v !== null);
-      hd(true, hv ? enc(v) : "", hv, null, null);
+
+  return {
+    enqueue(id, name, args) {
+      const promise = new PromiseCtor((res, rej) => {
+        invoke(mapSet,pending, id, { res: res, rej: rej, emitted: false });
+      });
+      invoke(queuePush,queue, { id: id, name: name, args: args });
+      return promise;
     },
-    (e) => hd(false, "", false, (e && e.name) ? String(e.name) : "Error",
-               (e && e.message !== undefined) ? String(e.message) : String(e))
-  );
-};
+    takeFrame() {
+      while (credits > 0) {
+        const item = invoke(queueShift,queue);
+        if (item === undefined) return "";
+        const entry = invoke(mapGet,pending, item.id);
+        if (!entry) continue;
+        entry.emitted = true;
+        credits -= 1;
+        return '{"type":"call","id":' + stringify(item.id) +
+          ',"name":' + stringify(item.name) +
+          ',"args":' + stringify(item.args) + "}";
+      }
+      return "";
+    },
+    resolve(id, payloadJson) {
+      const entry = invoke(mapGet,pending, id);
+      if (!entry) return;
+      invoke(mapDelete,pending, id);
+      if (entry.emitted) credits += 1;
+      entry.res(parse(payloadJson));
+    },
+    reject(id, typeJson, messageJson) {
+      const entry = invoke(mapGet,pending, id);
+      if (!entry) return;
+      invoke(mapDelete,pending, id);
+      if (entry.emitted) credits += 1;
+      const name = parse(typeJson);
+      const message = parse(messageJson);
+      const err = name === "TypeError"
+        ? new TypeErrorCtor(message)
+        : new ErrorCtor(message);
+      err.name = name;
+      entry.rej(err);
+    },
+    failed(type, messageJson) {
+      const message = parse(messageJson);
+      const err = type === "TypeError"
+        ? new TypeErrorCtor(message)
+        : new ErrorCtor(message);
+      err.name = type;
+      return PromiseCtor.reject(err);
+    },
+    pendingIds() {
+      let s = "";
+      let first = true;
+      invoke(mapForEach,pending, (_entry, id) => {
+        s += (first ? "" : ",") + stringify(StringCtor(id));
+        first = false;
+      });
+      return "[" + s + "]";
+    },
+    state() {
+      if (!terminal) return '{"done":false}';
+      return '{"done":true,"ok":' + (terminal.ok ? "true" : "false") +
+        ',"value":' + stringify(terminal.value) +
+        ',"has_value":' + (terminal.hasValue ? "true" : "false") +
+        ',"error":' + (terminal.error
+          ? '{"type":' + stringify(terminal.error.type) +
+            ',"message":' + stringify(terminal.error.message) + "}"
+          : "null") + "}";
+    },
+    start(src) {
+      let fn;
+      try {
+        fn = new FunctionCtor(
+          "tools",
+          "text",
+          "console",
+          "return (async () => {\"use strict\";\n" + src + "\n})();"
+        );
+      } catch (e) {
+        finish(false, "", false, errorName(e), errorMessage(e));
+        return;
+      }
+      let promise;
+      try {
+        promise = fn(tools, text, console);
+      } catch (e) {
+        finish(false, "", false, errorName(e), errorMessage(e));
+        return;
+      }
+      PromiseCtor.resolve(promise).then(
+        (v) => {
+          const hasValue = v !== undefined && v !== null;
+          finish(true, hasValue ? enc(v) : "", hasValue, null, null);
+        },
+        (e) => finish(false, "", false, errorName(e), errorMessage(e))
+      );
+    },
+  };
+})
 """
 
 
-def _scrub(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return obj.encode("utf-8", "replace").decode("utf-8")
-    if isinstance(obj, dict):
-        return {_scrub(k): _scrub(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_scrub(v) for v in obj]
-    return obj
+class _FrameTooLarge(ValueError):
+    """A frame did not fit inside the 10 MiB bridge limit."""
+
+
+class _IncompleteFrame(ValueError):
+    """The parent closed the bridge in the middle of a frame."""
+
+
+class _FrameReader:
+    """Read newline-delimited binary frames while never buffering over the limit.
+
+    The newline counts against the limit. A frame of exactly ``limit`` bytes is
+    accepted; a frame that needs more is rejected without draining it.
+    """
+
+    def __init__(self, stream: Any, limit: int) -> None:
+        self._stream = stream
+        self._limit = limit
+        self._buf = bytearray()
+
+    def read_frame(self) -> bytes | None:
+        while True:
+            newline = self._buf.find(b"\n")
+            if newline >= 0:
+                frame_len = newline + 1
+                if frame_len > self._limit:
+                    raise _FrameTooLarge("bridge frame exceeded size limit")
+                frame = bytes(self._buf[:newline])
+                del self._buf[:frame_len]
+                return frame
+            if len(self._buf) >= self._limit:
+                # The newline would necessarily make the frame oversized.
+                raise _FrameTooLarge("bridge frame exceeded size limit")
+            size = self._limit - len(self._buf)
+            try:
+                chunk = self._stream.read1(size)
+            except AttributeError:
+                chunk = self._stream.read(size)
+            if not chunk:
+                if not self._buf:
+                    return None
+                raise _IncompleteFrame("bridge closed mid-frame")
+            self._buf.extend(chunk)
+
+
+def _json_text(value: Any) -> str:
+    """Return ASCII-only JSON text, safe to hand to quickjs as a string."""
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _encode_frame(obj: dict[str, Any]) -> bytes:
+    """Serialize one frame once as UTF-8 JSON plus one newline."""
+    try:
+        text = json.dumps(obj, ensure_ascii=False)
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(obj, ensure_ascii=True)
+        data = text.encode("utf-8")
+    return data + b"\n"
+
+
+def _write_bytes(data: bytes) -> None:
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
 
 
 def _write(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(_scrub(obj), ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    """Write one serialized frame, rejecting (not clipping) oversized output."""
+    data = _encode_frame(obj)
+    if len(data) > _MAX_BRIDGE_BYTES:
+        raise _FrameTooLarge("bridge frame exceeded size limit")
+    _write_bytes(data)
+
+
+class _Abort(Exception):
+    """Unwind a host callback after a terminal frame has already been written."""
+
+
+def _emit_error(error_type: str, message: str, *, abort: bool = False) -> None:
+    """Write a small terminal error frame without any further host work."""
+    message = message.encode("utf-8", "replace").decode("utf-8")
+    try:
+        _write(
+            {
+                "type": "done",
+                "ok": False,
+                "error": {"type": error_type, "message": message},
+            }
+        )
+    except (BrokenPipeError, OSError):
+        pass
+    if abort:
+        raise _Abort()
+
+
+def _emit_too_large(message: str, *, abort: bool = False) -> None:
+    _emit_error("frame_too_large", message, abort=abort)
 
 
 def _resource_module() -> Any:
@@ -128,9 +408,6 @@ def _set_memory_limit(limit: int) -> None:
         pass
 
 
-_COUNTER = {"n": 0}
-
-
 def _emit_stats() -> None:
     """Report the effective RLIMIT_AS so a test can assert the child bound."""
     res = _resource_module()
@@ -138,43 +415,40 @@ def _emit_stats() -> None:
     _write({"type": "stats", "rlimit_as": limit})
 
 
+_COUNTER = {"n": 0}
+
+
 def _next_id() -> str:
     _COUNTER["n"] += 1
     return f"c{_COUNTER['n']}"
 
 
-def _clip(value: str) -> str:
-    """Keep a single frame under the bridge limit so the parent can read it."""
-    raw = value.encode("utf-8", "replace")
-    if len(raw) <= _MAX_BRIDGE_BYTES - 4096:
-        return value
-    kept = raw[: _MAX_BRIDGE_BYTES - 4096].decode("utf-8", "ignore")
-    return kept + f"\n[truncated: {len(raw)} bytes]"
-
-
-def _emit_text(v: Any, acc: dict[str, int], max_output: int) -> None:
-    # The JS side encodes, but the bridge can still deliver None for a value
-    # that JSON cannot represent. Never raise here: an exception inside a host
-    # callable surfaces as an opaque quickjs SystemError and kills the run.
-    v = "undefined" if v is None else str(v)
-    acc["n"] += len(v)
+def _emit_text(value: Any, acc: dict[str, int], max_output: int) -> None:
+    """Emit one text frame or abort the run on the output cap/frame limit."""
+    try:
+        text = "undefined" if value is None else str(value)
+    except Exception:
+        text = "undefined"
+    acc["n"] += len(text)
     if acc["n"] > max_output:
-        _write(
-            {
-                "type": "done",
-                "ok": False,
-                "error": {
-                    "type": "OutputCap",
-                    "message": f"output exceeded {max_output} chars",
-                },
-            }
+        _emit_error(
+            "OutputCap",
+            f"output exceeded {max_output} chars",
+            abort=True,
         )
-        raise SystemExit(0)
-    _write({"type": "text", "value": _clip(v)})
+    try:
+        _write({"type": "text", "value": text})
+    except _FrameTooLarge:
+        _emit_too_large(
+            f"text frame exceeded {_MAX_BRIDGE_BYTES} bytes",
+            abort=True,
+        )
 
 
-def _emit_call(ctx: Any, name: Any, args: Any) -> Any:
+def _emit_call(api: dict[str, Any], name: Any, args: Any) -> Any:
+    """Write one call frame and return the matching pending Promise."""
     call_id = _next_id()
+    safe_name = str(name)
     try:
         if hasattr(args, "json"):
             arg_str = args.json()
@@ -183,76 +457,52 @@ def _emit_call(ctx: Any, name: Any, args: Any) -> Any:
         elif args is None:
             arg_str = "{}"
         else:
-            return _rejected(
-                ctx,
+            return api["failed"](
                 "TypeError",
-                f"arguments for {str(name)!r} must be an object, got {type(args).__name__}",
+                _json_text(
+                    f"arguments for {safe_name!r} must be an object, "
+                    f"got {type(args).__name__}"
+                ),
             )
         if not isinstance(arg_str, str):
-            return _rejected(
-                ctx,
+            return api["failed"](
                 "TypeError",
-                f"arguments for {str(name)!r} are not serialisable",
+                _json_text(f"arguments for {safe_name!r} are not serialisable"),
             )
         parsed = json.loads(arg_str)
         if not isinstance(parsed, dict):
-            return _rejected(
-                ctx,
+            return api["failed"](
                 "TypeError",
-                f"arguments for {str(name)!r} must be an object, got {type(parsed).__name__}",
+                _json_text(
+                    f"arguments for {safe_name!r} must be an object, "
+                    f"got {type(parsed).__name__}"
+                ),
             )
-    except Exception as e:
-        return _rejected(
-            ctx,
+    except Exception as exc:
+        return api["failed"](
             "TypeError",
-            f"arguments for {str(name)!r} are not serialisable: {e}",
+            _json_text(f"arguments for {safe_name!r} are not serialisable: {exc}"),
         )
-    if len(arg_str.encode("utf-8", "replace")) > _MAX_BRIDGE_BYTES - 4096:
-        return _rejected(
-            ctx,
-            "TypeError",
-            f"arguments for {str(name)!r} exceed the {_MAX_BRIDGE_BYTES} byte limit",
+
+    frame = {
+        "type": "call",
+        "id": call_id,
+        "name": safe_name,
+        "args": arg_str,
+    }
+    try:
+        data = _encode_frame(frame)
+    except (TypeError, ValueError) as exc:
+        return api["failed"](
+            "TypeError", _json_text(f"arguments for {safe_name!r}: {exc}")
         )
-    _write(
-        {
-            "type": "call",
-            "id": call_id,
-            "name": str(name),
-            "args": arg_str,
-        }
-    )
-    return ctx.eval(f"__promise({json.dumps(call_id)})")
+    if len(data) > _MAX_BRIDGE_BYTES:
+        _emit_too_large(f"call frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True)
+        raise AssertionError("unreachable")
+    return api["enqueue"](call_id, safe_name, arg_str)
 
 
-def _rejected(ctx: Any, etype: str, message: str) -> Any:
-    """Reject the pending promise immediately, without a parent round trip."""
-    return ctx.eval(
-        f"(() => {{ const e = new TypeError({json.dumps(message)});"
-        f" e.name = {json.dumps(etype)}; return Promise.reject(e); }})()"
-    )
-
-
-def _build_context(
-    quickjs_mod: Any,
-    memory_bytes: int,
-    emit_text: Callable[[str], None],
-    host_done: Callable[[bool, str, bool, Any, Any], None],
-) -> Any:
-    ctx = quickjs_mod.Context()
-    # Do NOT set a time limit: quickjs forbids calling back into Python (the
-    # host callables used for every tool call and text) while one is set. The
-    # parent's watchdog is the authoritative deadline; it kills the group.
-    ctx.set_memory_limit(memory_bytes)
-    _emit_stats()
-    ctx.eval(_PRELUDE)
-    ctx.eval(_WRAP_HEAD)
-    ctx.add_callable("__host_text", emit_text)
-    ctx.add_callable("__host_done", host_done)
-    return ctx
-
-
-def _expose_tools(ctx: Any, table_names: list[str]) -> None:
-    # Expose one host-callable per identifier-safe table name.
+def _expose_tools(ctx: Any, table_names: list[str], api: dict[str, Any]) -> None:
     ctx.eval("globalThis.__TOOLS_RAW = Object.create(null);")
     for name in table_names:
         if not _IDENT_RE.match(name) or name in (
@@ -262,208 +512,333 @@ def _expose_tools(ctx: Any, table_names: list[str]) -> None:
         ):
             continue
 
-        def make(name: str) -> Callable[..., Any]:
+        def make(tool_name: str = name) -> Callable[..., Any]:
             def caller(*args: Any, **_kwargs: Any) -> Any:
                 arg0 = args[0] if args else {}
-                return _emit_call(ctx, name, arg0)
+                return _emit_call(api, tool_name, arg0)
 
             return caller
 
-        ctx.add_callable(f"__tool_{name}", make(name))
+        ctx.add_callable(f"__tool_{name}", make())
         ctx.eval(
-            f"globalThis.__TOOLS_RAW[{json.dumps(name)}] = globalThis.__tool_{name};"
+            f"globalThis.__TOOLS_RAW[{json.dumps(name)}] = "
+            f"globalThis.__tool_{name};"
         )
 
     def generic_call(name: Any, args: Any = None) -> Any:
-        return _emit_call(ctx, name, args)
+        return _emit_call(api, name, args)
 
     ctx.add_callable("__tool_generic", generic_call)
     ctx.eval('globalThis.__TOOLS_RAW["call"] = globalThis.__tool_generic;')
     ctx.eval("Object.freeze(globalThis.__TOOLS_RAW);")
 
 
-class _Outcome:
-    """The script's result, filled by __host_done from inside the run."""
+def _build_api(
+    quickjs_mod: Any,
+    memory_bytes: int,
+    emit_text: Callable[[str], None],
+    table_names: list[str],
+    max_concurrent_calls: int,
+) -> tuple[Any, dict[str, Any]]:
+    ctx = quickjs_mod.Context()
+    # Do NOT set a time limit: quickjs forbids calling back into Python (the
+    # host callables used for every tool call and text) while one is set. The
+    # parent's watchdog is the authoritative deadline.
+    ctx.set_memory_limit(memory_bytes)
+    _emit_stats()
+    ctx.add_callable("__host_text", emit_text)
 
-    def __init__(self) -> None:
-        self.done = False
-        self.ok = False
-        self.value = ""
-        self.has_value = False
-        self.err_type: Any = None
-        self.err_msg: Any = None
+    api: dict[str, Any] = {}
+    _expose_tools(ctx, table_names, api)
+    ctx.eval(_BOOTSTRAP + f"({int(max_concurrent_calls)});")
 
-    def record(
-        self, ok: Any, value: Any, has_value: Any, err_type: Any, err_msg: Any
-    ) -> None:
-        self.done = True
-        self.ok = bool(ok)
-        self.value = value if isinstance(value, str) else ""
-        self.has_value = bool(has_value)
-        self.err_type = err_type
-        self.err_msg = err_msg
+    # Keep direct function handles. They stay callable after the global object
+    # and every controller handle are deleted below.
+    for member in (
+        "enqueue",
+        "takeFrame",
+        "resolve",
+        "reject",
+        "failed",
+        "pendingIds",
+        "state",
+        "start",
+    ):
+        api[member] = ctx.eval(f"globalThis.__CODEMODE_API.{member}")
+    ctx.eval("delete globalThis.__CODEMODE_API;")
+    ctx.eval("delete globalThis.__TOOLS_RAW;")
+    ctx.eval("delete globalThis.__host_text;")
+    return ctx, api
 
 
-def _main() -> int:
-    first = sys.stdin.readline()
-    if not first:
+def _drain(ctx: Any, deadline: float) -> None:
+    """Run Promise jobs until none remain, checking the deadline between jobs."""
+    while True:
+        if time.monotonic() >= deadline:
+            # Let the parent watchdog mark the run timed out, then leave. The
+            # parent reports the timeout from its own state, not from a frame.
+            time.sleep(0.05)
+            raise SystemExit(0)
+        try:
+            has_job = ctx.execute_pending_job()
+        except Exception as exc:
+            _emit_error(type(exc).__name__, str(exc))
+            raise SystemExit(0)
+        if not has_job:
+            return
+
+
+def _read_state(api: dict[str, Any]) -> dict[str, Any]:
+    try:
+        raw = api["state"]()
+        state = json.loads(raw) if isinstance(raw, str) else {}
+    except Exception:
+        return {"done": False}
+    return state if isinstance(state, dict) else {"done": False}
+
+
+def _pending_ids(api: dict[str, Any]) -> list[str]:
+    try:
+        raw = api["pendingIds"]()
+        ids = json.loads(raw) if isinstance(raw, str) else []
+    except Exception:
+        return []
+    return [x for x in ids if isinstance(x, str)] if isinstance(ids, list) else []
+
+
+def _emit_ready(api: dict[str, Any]) -> None:
+    """Write every call frame the private credit window currently allows."""
+    while True:
+        try:
+            raw = api["takeFrame"]()
+        except Exception as exc:
+            _emit_error("bridge_error", str(exc), abort=True)
+            raise AssertionError("unreachable")
+        if not isinstance(raw, str) or not raw:
+            return
+        try:
+            data = raw.encode("utf-8") + b"\n"
+        except UnicodeEncodeError:
+            data = raw.encode("utf-8", "replace") + b"\n"
+        if len(data) > _MAX_BRIDGE_BYTES:
+            _emit_too_large(
+                f"call frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True
+            )
+            raise AssertionError("unreachable")
+        try:
+            _write_bytes(data)
+        except (BrokenPipeError, OSError):
+            raise _Abort()
+
+
+def _read_matching_result(
+    reader: _FrameReader, pending: set[str]
+) -> tuple[str, bool, str, dict[str, str]]:
+    """Read one result for a pending id, discarding unknown/duplicate ids.
+
+    Malformed frames and invalid bridge shapes are terminal ``bridge_error``s.
+    """
+    while True:
+        try:
+            raw = reader.read_frame()
+        except _FrameTooLarge:
+            _emit_too_large(
+                f"result frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True
+            )
+            raise AssertionError("unreachable")
+        except _IncompleteFrame:
+            _emit_error("bridge_error", "bridge closed mid-frame", abort=True)
+            raise AssertionError("unreachable")
+        if raw is None:
+            raise SystemExit(0)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            _emit_error("bridge_error", "result frame is not valid UTF-8", abort=True)
+            raise AssertionError("unreachable")
+        try:
+            frame = json.loads(text)
+        except json.JSONDecodeError:
+            _emit_error("bridge_error", "malformed result frame", abort=True)
+            raise AssertionError("unreachable")
+        if not isinstance(frame, dict):
+            _emit_error("bridge_error", "non-object result frame", abort=True)
+            raise AssertionError("unreachable")
+        if frame.get("type") != "result":
+            _emit_error("bridge_error", "result frame missing result type", abort=True)
+            raise AssertionError("unreachable")
+        call_id = frame.get("id")
+        if not isinstance(call_id, str):
+            _emit_error("bridge_error", "result frame missing a string id", abort=True)
+            raise AssertionError("unreachable")
+        if call_id not in pending:
+            # Unknown or duplicate id: safely discard it.
+            continue
+        ok = frame.get("ok")
+        if not isinstance(ok, bool):
+            _emit_error("bridge_error", "result frame missing a boolean ok", abort=True)
+            raise AssertionError("unreachable")
+        if ok:
+            payload = frame.get("payload", "")
+            if not isinstance(payload, str):
+                _emit_error(
+                    "bridge_error", "result frame has a non-string payload", abort=True
+                )
+                raise AssertionError("unreachable")
+            return call_id, True, payload, {}
+        error = frame.get("error") or {}
+        if not isinstance(error, dict):
+            _emit_error("bridge_error", "result frame has an invalid error", abort=True)
+            raise AssertionError("unreachable")
+        rendered = {str(k): str(v) for k, v in error.items()}
+        return call_id, False, "", rendered
+
+
+def _emit_done(state: dict[str, Any]) -> None:
+    if state.get("ok"):
+        try:
+            _write(
+                {
+                    "type": "done",
+                    "ok": True,
+                    "value": state.get("value", ""),
+                    "has_value": bool(state.get("has_value", False)),
+                }
+            )
+        except _FrameTooLarge:
+            _emit_too_large(f"done frame exceeded {_MAX_BRIDGE_BYTES} bytes")
+        return
+    error = state.get("error")
+    if not isinstance(error, dict):
+        error = {"type": "Error", "message": ""}
+    _emit_error(str(error.get("type", "Error")), str(error.get("message", "")))
+
+
+def _run() -> int:
+    reader = _FrameReader(sys.stdin.buffer, _MAX_BRIDGE_BYTES)
+    try:
+        first = reader.read_frame()
+    except (_FrameTooLarge, _IncompleteFrame) as exc:
+        _emit_error("bridge_error", str(exc))
+        return 0
+    if first is None:
         return 2
     try:
-        cfg = json.loads(first)
-        table_names = list(cfg.get("table", []))
-        body = str(cfg.get("code", ""))
+        text = first.decode("utf-8")
+        cfg = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _emit_error("bridge_error", f"malformed configuration frame: {exc}")
+        return 0
+    if not isinstance(cfg, dict):
+        _emit_error("bridge_error", "configuration frame is not an object")
+        return 0
+
+    table = cfg.get("table", [])
+    if not isinstance(table, list) or not all(isinstance(n, str) for n in table):
+        _emit_error("bridge_error", "configuration table is not a list of names")
+        return 0
+    body = cfg.get("code", "")
+    if not isinstance(body, str):
+        _emit_error("bridge_error", "configuration code is not a string")
+        return 0
+    try:
         max_output = int(cfg.get("max_output_chars", 200000))
-        # 512 MB fallback mirrors CODEMODE_CHILD_MEMORY_BYTES in codemode/config.py;
-        # the child cannot import wichy.
+        timeout_seconds = float(cfg.get("timeout_seconds", 30.0))
+        # 512 MB fallback mirrors CODEMODE_CHILD_MEMORY_BYTES in
+        # codemode/config.py; the child cannot import wichy.
         memory_bytes = int(cfg.get("memory_bytes", 512 * 1024 * 1024))
-    except Exception as exc:
-        _write(
-            {
-                "type": "done",
-                "ok": False,
-                "error": {"type": "BadConfig", "message": str(exc)},
-            }
-        )
+        max_concurrent_calls = int(cfg.get("max_concurrent_calls", 4))
+    except (TypeError, ValueError) as exc:
+        _emit_error("bridge_error", f"invalid configuration value: {exc}")
         return 0
 
     try:
         import quickjs
     except Exception as exc:  # pragma: no cover - packaging failure
-        _write(
-            {
-                "type": "done",
-                "ok": False,
-                "error": {"type": "ImportError", "message": str(exc)},
-            }
-        )
+        _emit_error("ImportError", str(exc))
         return 0
 
     _set_memory_limit(memory_bytes)
 
     acc = {"n": 0}
-    emit_text = partial(_emit_text, acc=acc, max_output=max_output)
-    outcome = _Outcome()
 
-    ctx = _build_context(quickjs, memory_bytes, emit_text, outcome.record)
-    _expose_tools(ctx, table_names)
+    def emit_text(value: str) -> None:
+        _emit_text(value, acc=acc, max_output=max_output)
 
     try:
-        ctx.eval(f"globalThis.__run({json.dumps(body)});")
-    except Exception as exc:
-        _write(
-            {
-                "type": "done",
-                "ok": False,
-                "error": {"type": type(exc).__name__, "message": str(exc)},
-            }
+        ctx, api = _build_api(
+            quickjs, memory_bytes, emit_text, table, max_concurrent_calls
         )
+    except Exception as exc:
+        _emit_error("bridge_error", str(exc))
+        return 0
+
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout_seconds)
+    try:
+        api["start"](body)
+    except _Abort:
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _emit_error(type(exc).__name__, str(exc))
         return 0
 
     while True:
-        _settle(ctx)
-        if outcome.done:
-            break
-        pending = _pending_ids(ctx)
-        if not pending:
-            _write(
-                {
-                    "type": "done",
-                    "ok": False,
-                    "error": {
-                        "type": "Error",
-                        "message": "script suspended without a settled result",
-                    },
-                }
-            )
+        try:
+            _drain(ctx, deadline)
+        except _Abort:
             return 0
-        _answer_one(ctx, pending[0])
+        try:
+            _emit_ready(api)
+        except _Abort:
+            return 0
+        state = _read_state(api)
+        if state.get("done"):
+            _emit_done(state)
+            return 0
+        ids = _pending_ids(api)
+        if not ids:
+            _emit_error("Error", "script suspended without a settled result")
+            return 0
+        try:
+            call_id, ok, payload, error = _read_matching_result(reader, set(ids))
+        except _Abort:
+            return 0
+        try:
+            if ok:
+                api["resolve"](call_id, _json_text(payload))
+            else:
+                api["reject"](
+                    call_id,
+                    _json_text(error.get("type", "Error")),
+                    _json_text(error.get("message", "")),
+                )
+        except _Abort:
+            return 0
+        except Exception as exc:
+            _emit_error("bridge_error", str(exc))
+            return 0
 
-    if outcome.ok:
-        _write(
-            {
-                "type": "done",
-                "ok": True,
-                "value": _clip(outcome.value),
-                "has_value": outcome.has_value,
-            }
-        )
-    else:
-        _write(
-            {
-                "type": "done",
-                "ok": False,
-                "error": {
-                    "type": str(outcome.err_type or "Error"),
-                    "message": _clip(str(outcome.err_msg or "")),
-                },
-            }
-        )
     return 0
 
 
-def _pending_ids(ctx: Any) -> list[str]:
+def _main() -> int:
     try:
-        ids: list[str] = json.loads(ctx.eval("JSON.stringify(Object.keys(__pend))"))
-        return ids
-    except Exception:
-        return []
-
-
-def _settle(ctx: Any) -> None:
-    n = 0
-    while ctx.execute_pending_job():
-        n += 1
-        if n > 100000:
-            break
-
-
-def _answer_one(ctx: Any, call_id: str) -> None:
-    """Block for one parent frame and resolve its promise."""
-    line = sys.stdin.readline(_MAX_BRIDGE_BYTES + 1)
-    if (
-        line
-        and len(line.encode("utf-8", "replace")) > _MAX_BRIDGE_BYTES
-        and not line.endswith("\n")
-    ):
-        _write(
-            {
-                "type": "done",
-                "ok": False,
-                "error": {
-                    "type": "Bridge",
-                    "message": "result message exceeded size limit",
-                },
-            }
-        )
-        # Drain the rest of this oversized line so the parent's write can
-        # complete and it reads our done frame instead of a broken pipe.
-        while not line.endswith("\n"):
-            line = sys.stdin.readline(65536)
-            if not line:
-                break
-        raise SystemExit(0)
-    if not line:
-        raise SystemExit(0)
-    frame = json.loads(line)
-    if frame.get("type") != "result" or frame.get("id") != call_id:
-        # Out-of-order or stray frame: resolve what it names, drop the rest.
-        call_id = frame.get("id", call_id)
-    key = json.dumps(call_id)
-    if frame.get("ok"):
-        payload = json.dumps(frame.get("payload", ""))
-        ctx.eval(
-            f"if (__pend[{key}]) {{ __pend[{key}].res({payload}); "
-            f"delete __pend[{key}]; }}"
-        )
-    else:
-        err = frame.get("error") or {}
-        etype = json.dumps(str(err.get("type", "Error")))
-        msg = json.dumps(str(err.get("message", "")))
-        ctx.eval(
-            f"if (__pend[{key}]) {{ const e = new Error({msg}); "
-            f"e.name = {etype}; __pend[{key}].rej(e); delete __pend[{key}]; }}"
-        )
-    _settle(ctx)
+        return _run()
+    except SystemExit:
+        raise
+    except _Abort:
+        return 0
+    except BrokenPipeError:
+        return 0
+    except Exception as exc:
+        try:
+            _emit_error("bridge_error", str(exc))
+        except Exception:
+            pass
+        return 0
 
 
 if __name__ == "__main__":

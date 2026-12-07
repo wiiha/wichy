@@ -18,6 +18,7 @@ from wichy.helpers.interaction_provider import get_interaction_provider
 from wichy.helpers.verification_provider import get_verification_provider
 from wichy.tools import kill_registry
 from wichy.tools.base import BaseTool
+from wichy.tools.codemode.access import final_tools_scope, server_execution_scope
 from wichy.tools.task.base import (
     get_task_agent,
     get_task_agent_history_entry,
@@ -510,6 +511,7 @@ def register_routes(bp: Blueprint):
                 "schema": tool.to_function_definition(),
             }
             for tool in root_agent.tools
+            if tool.is_visible_to_model()
         ]
         return jsonify({"tools": tools})
 
@@ -528,7 +530,10 @@ def register_routes(bp: Blueprint):
             return jsonify({"error": "arguments must be an object"}), 400
 
         tool = _find_tool_by_name(root_agent.tools, name)
-        if tool is None:
+        if tool is None or not tool.is_direct_call_target():
+            # An ONLY tool is script-only. It is rejected with the same shape as
+            # an unknown name, before verification, so its existence is not
+            # disclosed to a direct API caller.
             return jsonify({"error": "tool not found"}), 404
 
         # The "verified" flag is a cooperative signal, not authentication: a
@@ -545,22 +550,28 @@ def register_routes(bp: Blueprint):
             )
 
         try:
-            if verified:
-                # Bypass the human-verification decorator by temporarily
-                # disabling interactive verification, while still running the
-                # full validate_and_execute pipeline. NOTE: the flag is
-                # process-global, so nested tool calls of a task agent also
-                # skip verification while it is set.
-                from wichy.config.settings import settings
+            # Record the root agent's final tool list for the duration of the
+            # call so a server-invoked Code Mode script sees the same table the
+            # model would. server_execution_scope then restricts the nested
+            # script table to YES, so ONLY stays unreachable. Both scopes restore
+            # in finally, so a failed call cannot leak state.
+            with final_tools_scope(root_agent.tools), server_execution_scope():
+                if verified:
+                    # Bypass the human-verification decorator by temporarily
+                    # disabling interactive verification, while still running the
+                    # full validate_and_execute pipeline. NOTE: the flag is
+                    # process-global, so nested tool calls of a task agent also
+                    # skip verification while it is set.
+                    from wichy.config.settings import settings
 
-                previous_skip = settings.skip_human_verification
-                try:
-                    settings.skip_human_verification = True
+                    previous_skip = settings.skip_human_verification
+                    try:
+                        settings.skip_human_verification = True
+                        result = tool.validate_and_execute(**arguments)
+                    finally:
+                        settings.skip_human_verification = previous_skip
+                else:
                     result = tool.validate_and_execute(**arguments)
-                finally:
-                    settings.skip_human_verification = previous_skip
-            else:
-                result = tool.validate_and_execute(**arguments)
         except Exception:
             logger.exception("Tool execution failed")
             return jsonify({"error": "tool execution failed"}), 500

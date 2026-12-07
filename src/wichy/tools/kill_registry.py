@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 # ---------------------------------------------------------------------------
 # Public constants
@@ -90,7 +90,7 @@ class KillRecord:
         tool_name: str,
         arguments: Dict[str, Any],
         agent_id: str,
-        thread: threading.Thread,
+        thread: Optional[threading.Thread] = None,
         in_task_agent_frame: bool = False,
     ) -> None:
         self.tool_call_id = tool_call_id
@@ -98,9 +98,10 @@ class KillRecord:
         self.arguments = arguments
         self.agent_id = agent_id
         #: The executing thread object (liveness checks for the kill
-        #: backstop; idents get recycled, objects do not).
+        #: backstop; idents get recycled, objects do not). ``None`` for a
+        #: pending record created before its worker has started.
         self.thread = thread
-        self.thread_ident = thread.ident or 0
+        self.thread_ident = (thread.ident or 0) if thread is not None else 0
         #: True inside a task agent frame: arms the longer backstop grace.
         self.in_task_agent_frame = in_task_agent_frame
         #: For ``task`` tool calls: the agent_id of the spawned task
@@ -117,6 +118,11 @@ class KillRecord:
         self._process: Optional[subprocess.Popen[Any]] = None
         #: True once a process-group kill has been attempted.
         self.process_killed = False
+        #: Optional outer-run cancellation callback, supplied by the Code
+        #: Mode coordinator. When set, ``request_kill`` delivers through it
+        #: instead of attaching to a process or arming the async monitor.
+        #: Signature: ``callback(reason: Optional[str]) -> None``.
+        self.outer_run_cancel: Optional[Callable[[Optional[str]], None]] = None
 
     # -- process plumbing (used by subprocess tools like bash) --------------
 
@@ -295,6 +301,91 @@ def register(
     return record
 
 
+def register_pending(
+    tool_call_id: str,
+    tool_name: str,
+    arguments: Dict[str, Any],
+    agent_id: str = "root",
+    in_task_agent_frame: bool = False,
+) -> KillRecord:
+    """Register a pending call that has no executing thread yet.
+
+    Used by callers that start a gated worker afterwards: the record
+    exists so a kill can be requested before the worker starts, but no
+    thread/ident is attached until ``attach_thread`` runs. Unlike
+    ``register``, this never replaces an existing live record: if the id
+    is already in-flight, the existing record is returned unchanged.
+    """
+    with _LOCK:
+        existing = _REGISTRY.get(tool_call_id)
+        if existing is not None:
+            return existing
+        record = KillRecord(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            agent_id=agent_id,
+            thread=None,
+            in_task_agent_frame=in_task_agent_frame,
+        )
+        _REGISTRY[record.tool_call_id] = record
+        return record
+
+
+def attach_thread(record: KillRecord, thread: threading.Thread) -> bool:
+    """Attach the actual worker thread to a pending record under the lock.
+
+    Returns True if the record is still the registry's live record and no
+    kill has been requested; False if it was killed (the mark/reason are
+    preserved) or is no longer live. The caller must check the return
+    value before running the tool body: a False means the body must not
+    execute. No async monitor is started here.
+    """
+    with _LOCK:
+        live = _REGISTRY.get(record.tool_call_id)
+        if live is not record:
+            return False
+        record.thread = thread
+        record.thread_ident = thread.ident or 0
+        return not record.kill_requested.is_set()
+
+
+def attach_outer_cancel(
+    record: KillRecord, callback: Callable[[Optional[str]], None]
+) -> None:
+    """Attach an outer-run cancellation callback to ``record`` by identity.
+
+    If a kill was already requested, the callback is invoked immediately
+    with the preserved reason, outside the registry lock, so a late attach
+    still delivers the cancellation.
+    """
+    with _LOCK:
+        live = _REGISTRY.get(record.tool_call_id)
+        if live is not record:
+            return
+        record.outer_run_cancel = callback
+        already = record.kill_requested.is_set()
+        reason = record.reason
+    if already:
+        try:
+            callback(reason)
+        except BaseException:
+            pass
+
+
+def detach_outer_cancel(
+    record: KillRecord, callback: Callable[[Optional[str]], None]
+) -> None:
+    """Detach the outer-run callback by identity (stale detach is a no-op).
+
+    Only clears the callback if it is still the exact object supplied, so
+    a stale ``finally`` from an earlier run cannot remove a newer one.
+    """
+    with _LOCK:
+        if record.outer_run_cancel is callback:
+            record.outer_run_cancel = None
+
+
 def unregister(tool_call_id: str) -> None:
     """Remove a finished call from the registry (idempotent)."""
     with _LOCK:
@@ -378,6 +469,8 @@ def request_kill(tool_call_id: str, reason: Optional[str] = None) -> bool:
         has_process = record._process is not None
         in_task_frame = record.in_task_agent_frame
         task_agent_id = record.task_agent_id
+        outer_callback = record.outer_run_cancel
+        has_thread = record.thread is not None and bool(record.thread_ident)
         self_kill = record.thread_ident == threading.current_thread().ident
     # Outside the lock: side effects. Repeat requests do nothing here.
     if already_marked:
@@ -387,9 +480,16 @@ def request_kill(tool_call_id: str, reason: Optional[str] = None) -> bool:
     if task_agent_id is not None:
         _stop_task_agent(task_agent_id, reason)
         kill_calls_for_agent(task_agent_id, reason)
-    if has_process:
+    if outer_callback is not None:
+        # Outer records own delivery: the coordinator stores the reason
+        # and writes to its self-pipe. Never arm the async monitor here.
+        try:
+            outer_callback(reason)
+        except BaseException:
+            pass
+    elif has_process:
         record.kill_process_group()
-    elif not self_kill:
+    elif has_thread and not self_kill:
         _start_async_raise_monitor(
             record,
             _TASK_ASYNC_RAISE_GRACE_S if in_task_frame else _ASYNC_RAISE_GRACE_S,
@@ -515,15 +615,26 @@ def last_call_kill_reason() -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def finish_call(tool_call_id: str) -> None:
+def finish_call(
+    tool_call_id: str, expected_record: Optional[KillRecord] = None
+) -> None:
     """Unregister a call; if it was killed, append to bounded history.
 
     MUST be called from the executing thread in a finally block, so a
     record never leaks past its call. Keep the surrounding finally
     block tiny: an async-raise straggler landing inside it would
     escape both validate_and_execute's except handlers.
+
+    When ``expected_record`` is supplied, the pop is identity-checked: if
+    the registry holds a different object under this id (a stale finish
+    for a re-registered id), nothing is popped.
     """
     with _LOCK:
+        if (
+            expected_record is not None
+            and _REGISTRY.get(tool_call_id) is not expected_record
+        ):
+            return
         record = _REGISTRY.pop(tool_call_id, None)
         if record is not None:
             record.finish_time = time.time()
@@ -643,7 +754,7 @@ def _start_async_raise_monitor(record: KillRecord, grace_s: float) -> None:
                 if live is not record:
                     # Call finished (or id re-registered): done.
                     return
-            if not record.thread.is_alive():
+            if record.thread is None or not record.thread.is_alive():
                 return
             if record.thread_ident == threading.get_ident():
                 # Executing thread requested its own kill: it observes

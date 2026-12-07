@@ -201,15 +201,25 @@ class BaseTool(ABC, metaclass=ToolMeta):
         agent_id = kwargs.pop("_agent_id", None) or (
             kill_registry.current_agent_id() or "root"
         )
-        # Register before validation starts, so a kill can arrive at any point
-        # of this call's life (hooks / verification included).
-        record = kill_registry.register(
-            tool_call_id=tool_call_id,
-            tool_name=self.name,
-            arguments=kwargs,
-            agent_id=agent_id,
-            in_task_agent_frame=self.is_task_agent_tool,
+        # A Code Mode coordinator may supply an already-registered record.
+        # Reuse it instead of registering/replacing; keep the id consistent
+        # with the record so the identity-checked finish finds it.
+        supplied_record: Optional[kill_registry.KillRecord] = kwargs.pop(
+            "_registry_record", None
         )
+        if supplied_record is not None:
+            record = supplied_record
+            tool_call_id = record.tool_call_id
+        else:
+            # Register before validation starts, so a kill can arrive at any
+            # point of this call's life (hooks / verification included).
+            record = kill_registry.register(
+                tool_call_id=tool_call_id,
+                tool_name=self.name,
+                arguments=kwargs,
+                agent_id=agent_id,
+                in_task_agent_frame=self.is_task_agent_tool,
+            )
         # Expose the record to execute() via a thread-local: tools like
         # task/bash attach their spawned agent/process to it so kills
         # can reach them. Saved/restored around execute() for nesting.
@@ -384,7 +394,7 @@ class BaseTool(ABC, metaclass=ToolMeta):
             for _attempt in range(3):
                 try:
                     kill_registry.set_current_record(previous_record)
-                    kill_registry.finish_call(tool_call_id)
+                    kill_registry.finish_call(tool_call_id, expected_record=record)
                     killed_flag = kill_registry.record_is_killed(record)
                     kill_reason = kill_registry.record_kill_reason(record)
                     kill_registry.mark_last_call_killed(killed_flag, kill_reason)

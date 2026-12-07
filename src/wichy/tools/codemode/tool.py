@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import threading
-import time
+from enum import Enum
 from typing import Any, Generator, Iterable, NamedTuple, Optional
 
 from pydantic import Field
@@ -21,12 +21,56 @@ from wichy.tools.codemode.config import CODEMODE_MAX_TOOL_CALLS, clamp_timeout
 from wichy.tools.codemode.config import load as load_codemode_config
 from wichy.tools.codemode.sandbox import (
     CallResult,
+    CallSummary,
     Event,
     Limit,
     QuickJsSandbox,
     RunState,
     Sandbox,
 )
+
+
+class RunStatus(str, Enum):
+    OK = "ok"
+    SCRIPT_ERROR = "script_error"
+    TIMEOUT = "timeout"
+    CANCELLED = "cancelled"
+    OUTPUT_CAP = "output_cap"
+    CALL_CAP = "call_cap"
+    FRAME_TOO_LARGE = "frame_too_large"
+    BRIDGE_ERROR = "bridge_error"
+    CHILD_CRASH = "child_crash"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
+
+
+class CallStatus(str, Enum):
+    """Internal classification of a nested call's transport outcome."""
+
+    OK = "ok"
+    TOOL_ERROR = "tool_error"
+    UNKNOWN_TOOL = "unknown_tool"
+    HOST_FAULT = "host_fault"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+
+
+def _call_result(
+    ok: bool,
+    value: str = "",
+    error: Optional[dict[str, str]] = None,
+    status: CallStatus = CallStatus.OK,
+) -> CallResult:
+    """Build a CallResult carrying an optional internal status classification."""
+    return CallResult(ok=ok, value=value, error=error, status=status.value)
+
+
+class RunOutcome(NamedTuple):
+    status: str
+    output: list[str]
+    final_value: Optional[str]
+    error: Optional[dict[str, str]]
+    truncated: bool
+    calls: list[CallSummary]
 
 
 class CodeModeParameters(ParametersModel):
@@ -163,6 +207,9 @@ class CodeModeTool(BaseTool):
 
     def __init__(self, sandbox: Optional[Sandbox] = None) -> None:
         self._sandbox: Sandbox = sandbox or QuickJsSandbox()
+        self.last_run_outcome = RunOutcome(
+            RunStatus.OK.value, [], None, None, False, []
+        )
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
         # Capture the agent id now: it is popped before execute() and absent
@@ -177,8 +224,8 @@ class CodeModeTool(BaseTool):
             timeout_s=timeout,
             max_output_chars=cfg.max_output_chars,
             max_tool_calls=CODEMODE_MAX_TOOL_CALLS,
+            max_concurrent_calls=cfg.max_concurrent_calls,
         )
-        deadline = time.monotonic() + timeout
 
         entries = script_entries(self._script_table())
         names = [e.script_name for e in entries]
@@ -195,14 +242,97 @@ class CodeModeTool(BaseTool):
             by_name.setdefault(e.tool.name, e.tool)
 
         state = RunState()
+        counts = {"admitted": 0, "cap": False}
         buffer: list[str] = []
-        gen = self._sandbox.run(code, names, limits, state)
-        event = self._drive(
-            gen, by_name, limits, state, agent_id, deadline, timeout, buffer
+        from wichy.tools import kill_registry
+
+        outer_record = kill_registry.current_record()
+
+        def on_outer_cancel(reason: Optional[str]) -> None:
+            # Nonblocking: cancels the run and hands nested kills to a daemon.
+            state.request_cancel(reason)
+
+        def on_call(event: Event, callback: Any) -> None:
+            if state.is_cancelled():
+                return
+            counts["admitted"] += 1
+            if counts["admitted"] > limits.max_tool_calls:
+                counts["cap"] = True
+                state.request_cancel(None)
+                return
+            state.admit_call(event.call_id, event.call_id, event.name)
+            self._start_worker(event, callback, by_name, state, agent_id)
+
+        if outer_record is not None:
+            kill_registry.attach_outer_cancel(outer_record, on_outer_cancel)
+        gen: Optional[Generator[Event, Any, None]] = None
+        try:
+            gen = self._sandbox.run_concurrent(code, names, limits, state, on_call)
+            event = self._drive_concurrent(gen, limits, counts, buffer)
+        except Exception as exc:
+            event = Event(
+                kind="done",
+                error={"type": "bridge_error", "message": _safe_msg(exc)},
+            )
+        finally:
+            if gen is not None:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            state.request_active_kills(state.cancel_reason())
+            if outer_record is not None:
+                kill_registry.detach_outer_cancel(outer_record, on_outer_cancel)
+        if counts["cap"]:
+            status = RunStatus.CALL_CAP
+            error = {"type": "CallCap", "message": "tool call limit exceeded"}
+            truncated = True
+        elif event is not None and event.timed_out:
+            status = RunStatus.TIMEOUT
+            error = {"type": "Timeout", "message": "codemode timeout"}
+            truncated = True
+        elif event is not None and event.cancelled:
+            status = RunStatus.CANCELLED
+            error = {
+                "type": "Cancelled",
+                "message": state.cancel_reason() or "user stopped",
+            }
+            truncated = False
+        elif event is not None and event.error is not None:
+            error_type = event.error.get("type", "Error")
+            status = {
+                "OutputCap": RunStatus.OUTPUT_CAP,
+                "frame_too_large": RunStatus.FRAME_TOO_LARGE,
+                "ChildCrash": RunStatus.CHILD_CRASH,
+                "sandbox_unavailable": RunStatus.SANDBOX_UNAVAILABLE,
+                "ImportError": RunStatus.SANDBOX_UNAVAILABLE,
+            }.get(error_type, RunStatus.SCRIPT_ERROR)
+            if (
+                error_type in ("bridge_error", "Bridge")
+                or "bridge" in error_type.lower()
+            ):
+                status = RunStatus.BRIDGE_ERROR
+            error = event.error
+            truncated = status in (RunStatus.OUTPUT_CAP, RunStatus.FRAME_TOO_LARGE)
+        else:
+            status = RunStatus.OK
+            error = None
+            truncated = False
+        state.set_terminal(status.value, error, truncated)
+        final_status = state.terminal_status() or status.value
+        state.finalize_calls(
+            CallStatus.TIMED_OUT.value
+            if final_status == RunStatus.TIMEOUT.value
+            else CallStatus.CANCELLED.value
         )
-        if event is not None:
+        if counts["cap"]:
+            pass
+        elif event is not None:
             if event.timed_out:
                 buffer.append(_limit_marker("timeout after", f"{timeout:g}s"))
+            elif event.cancelled:
+                reason = state.cancel_reason() or "user stopped"
+                buffer.append(f"[error: cancelled: {reason}]")
             elif event.error is not None:
                 if event.error.get("type") == "OutputCap":
                     buffer.append(
@@ -214,53 +344,86 @@ class CodeModeTool(BaseTool):
                     buffer.append(_sanitize_error(event.error))
             elif event.has_value:
                 buffer.append(event.value)
-
+        final_value = (
+            event.value
+            if event is not None and event.has_value and status is RunStatus.OK
+            else None
+        )
+        self.last_run_outcome = RunOutcome(
+            final_status,
+            list(buffer),
+            final_value,
+            state.terminal_error(),
+            state.terminal_truncated(),
+            state.call_summaries(),
+        )
         return "\n".join(buffer)
 
-    def _drive(
+    def _drive_concurrent(
         self,
         gen: Generator[Event, Any, None],
-        by_name: dict[str, BaseTool],
         limits: Limit,
-        state: RunState,
-        agent_id: str,
-        deadline: float,
-        timeout: float,
+        counts: dict[str, Any],
         buffer: list[str],
     ) -> Optional[Event]:
-        """Pump sandbox events into ``buffer``.
-
-        Returns the terminal event, or ``None`` when a stopped run already
-        appended its own truncation marker.
-        """
+        """Consume coordinator events; workers publish results independently."""
         try:
             event = next(gen)
-            n_calls = 0
             while event.kind != "done":
                 if event.kind == "text":
                     buffer.append(event.value)
-                    event = next(gen)
-                elif event.kind == "call":
-                    n_calls += 1
-                    if n_calls > limits.max_tool_calls:
-                        gen.close()
-                        buffer.append(
-                            _truncated(f"exceeded {limits.max_tool_calls} tool calls")
-                        )
-                        return None
-                    result = self._dispatch_bounded(
-                        by_name, event, agent_id, state, deadline
-                    )
-                    if result is None:
-                        gen.close()
-                        buffer.append(_limit_marker("timeout after", f"{timeout:g}s"))
-                        return None
-                    event = gen.send(result)
-                else:
-                    event = next(gen)
+                event = next(gen)
+            if counts["cap"]:
+                buffer.append(
+                    _truncated(f"exceeded {limits.max_tool_calls} tool calls")
+                )
+                return None
             return event
         except StopIteration:
             return Event(kind="done", error={"type": "Bridge", "message": "closed"})
+
+    def _start_worker(
+        self,
+        event: Event,
+        callback: Any,
+        by_name: dict[str, BaseTool],
+        state: RunState,
+        agent_id: str,
+    ) -> None:
+        """Start one independent daemon worker; publish its completion callback."""
+
+        def work() -> None:
+            try:
+                if state.is_cancelled():
+                    result = _call_result(
+                        ok=False,
+                        error={
+                            "type": "Timeout" if state.is_timed_out() else "Cancelled",
+                            "message": state.cancel_reason() or "cancelled",
+                        },
+                        status=(
+                            CallStatus.TIMED_OUT
+                            if state.is_timed_out()
+                            else CallStatus.CANCELLED
+                        ),
+                    )
+                else:
+                    result = self._dispatch(by_name, event, agent_id, state)
+            except Exception as exc:
+                result = _call_result(
+                    ok=False,
+                    error={"type": type(exc).__name__, "message": _safe_msg(exc)},
+                    status=CallStatus.HOST_FAULT,
+                )
+            result.call_id = event.call_id
+            state.resolve_call(
+                event.call_id,
+                result.status or CallStatus.OK.value,
+                result.error,
+            )
+            callback(result)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _offload_input_args(self, final_args: dict[str, Any]) -> dict[str, Any]:
         redacted = dict(final_args)
@@ -272,55 +435,22 @@ class CodeModeTool(BaseTool):
     # -- internals ---------------------------------------------------------
 
     def _script_table(self) -> list[BaseTool]:
-        # ONLY is a model-facing control, not an API control: with no thread-local
+        # ONLY is a model-facing control, not an API control: with no recorded
         # list (e.g. a direct server execute) the table is empty and never falls
-        # back to the registry.
-        from wichy.tools.codemode.access import get_final_tools
+        # back to the registry. During server execution only YES is reachable,
+        # so an ONLY tool can never be nested through the API.
+        from wichy.tools.codemode.access import (
+            get_final_tools,
+            server_execution_active,
+        )
 
         tools = get_final_tools() or []
-        return [
-            t
-            for t in tools
-            if t is not self and t.codemode in (CodeModeAccess.YES, CodeModeAccess.ONLY)
-        ]
-
-    def _dispatch_bounded(
-        self,
-        by_name: dict[str, BaseTool],
-        event: Event,
-        agent_id: str,
-        state: RunState,
-        deadline: float,
-    ) -> "CallResult | None":
-        """Dispatch on a daemon worker and wait only until the deadline.
-
-        A nested call that blocks in C (time.sleep, blocking IO) cannot be
-        interrupted in-process. Waiting on a daemon thread lets the run return
-        at the deadline regardless. On deadline the tool requests the kill
-        itself (kills any subprocess group; async-raise for pure-Python),
-        because ``gen.close()`` would otherwise stop the watchdog before it
-        fires and a timed-out nested call would never be interrupted.
-        """
-        result_box: dict[str, CallResult] = {}
-
-        def work() -> None:
-            result_box["r"] = self._dispatch(by_name, event, agent_id, state)
-
-        worker = threading.Thread(target=work, daemon=True)
-        worker.start()
-        worker.join(max(0.0, deadline - time.monotonic()))
-        if worker.is_alive():
-            state.mark_timed_out()
-            in_flight = state.get_in_flight()
-            if in_flight:
-                try:
-                    from wichy.tools.kill_registry import request_kill
-
-                    request_kill(in_flight, "codemode timeout")
-                except Exception:
-                    pass
-            return None
-        return result_box.get("r")
+        allowed = (
+            (CodeModeAccess.YES,)
+            if server_execution_active()
+            else (CodeModeAccess.YES, CodeModeAccess.ONLY)
+        )
+        return [t for t in tools if t is not self and t.codemode in allowed]
 
     def _dispatch(
         self,
@@ -329,37 +459,90 @@ class CodeModeTool(BaseTool):
         agent_id: str,
         state: RunState,
     ) -> CallResult:
-        from wichy.tools.kill_registry import generate_tool_call_id
+        from wichy.tools import kill_registry
 
         target = by_name.get(event.name)
         if target is None:
-            return CallResult(
+            return _call_result(
                 ok=False,
                 error={
                     "type": "UnknownTool",
                     "message": f"no tool named {event.name!r}",
                 },
+                status=CallStatus.UNKNOWN_TOOL,
             )
-        call_id = generate_tool_call_id()
-        state.set_in_flight(call_id)
+
+        # A globally unique id is registered before the daemon worker starts,
+        # so a kill can arrive at any point in the call's life. The record is
+        # tracked by identity in the run state for timeout/cancel targeting.
+        call_id = kill_registry.generate_tool_call_id()
+        record = kill_registry.register_pending(
+            call_id,
+            target.name,
+            dict(event.args),
+            agent_id=agent_id,
+        )
+        if not state.add_active(record):
+            kill_registry.request_kill(call_id, state.cancel_reason() or "cancelled")
+            kill_registry.finish_call(call_id, expected_record=record)
+            return _call_result(
+                ok=False,
+                error={"type": "Cancelled", "message": "cancelled"},
+                status=CallStatus.CANCELLED,
+            )
+        attached = False
         try:
-            value = target.validate_and_execute(
-                **event.args,
-                _tool_call_id=call_id,
-                _agent_id=agent_id,
-                _can_query_results=False,
+            attached = kill_registry.attach_thread(record, threading.current_thread())
+            if not attached:
+                reason = kill_registry.killed_reason(call_id) or "cancelled"
+                return _call_result(
+                    ok=False,
+                    error={"type": "Cancelled", "message": reason},
+                    status=CallStatus.CANCELLED,
+                )
+            try:
+                value = target.validate_and_execute(
+                    **event.args,
+                    _registry_record=record,
+                    _agent_id=agent_id,
+                    _can_query_results=False,
+                )
+            except Exception as exc:  # host fault: reject the Promise
+                return _call_result(
+                    ok=False,
+                    error={"type": type(exc).__name__, "message": _safe_msg(exc)},
+                    status=CallStatus.HOST_FAULT,
+                )
+
+            # Classify the kill state after return. Cancelled/timed-out calls
+            # are never reported as ok.
+            if state.is_timed_out():
+                return _call_result(
+                    ok=False,
+                    error={"type": "Timeout", "message": "codemode timeout"},
+                    status=CallStatus.TIMED_OUT,
+                )
+            if kill_registry.record_is_killed(record):
+                reason = kill_registry.killed_reason(call_id) or "cancelled"
+                return _call_result(
+                    ok=False,
+                    error={"type": "Cancelled", "message": reason},
+                    status=CallStatus.CANCELLED,
+                )
+
+            if value is None:
+                value = ""
+            elif not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=True)
+            status = (
+                CallStatus.TOOL_ERROR if value.startswith("[error") else CallStatus.OK
             )
-        except Exception as exc:  # host fault: reject the Promise
-            return CallResult(
-                ok=False, error={"type": type(exc).__name__, "message": _safe_msg(exc)}
-            )
+            return _call_result(ok=True, value=value, status=status)
         finally:
-            state.set_in_flight(None)
-        if value is None:
-            value = ""
-        elif not isinstance(value, str):
-            value = json.dumps(value, ensure_ascii=True)
-        return CallResult(ok=True, value=value)
+            state.retire_active(record)
+            if not attached:
+                kill_registry.finish_call(call_id, expected_record=record)
+
 
 def warn_unreachable_only_tools(tools: Iterable[BaseTool]) -> None:
     if load_codemode_config().enabled:

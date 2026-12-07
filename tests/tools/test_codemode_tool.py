@@ -373,3 +373,63 @@ def test_by_name_duplicate_real_name_keeps_first_tool_call_route():
     second_entry = [e for e in entries if e.tool.tag == "second"][0]
     assert by_name[second_entry.script_name].tag == "second"
     assert second_entry.script_name != "x"
+
+
+@real
+def test_real_execute_child_nested_echo():
+    """A true CodeModeTool.execute() reaches the child and a nested tool."""
+    tool = CodeModeTool()
+    prev = set_final_tools(tool_set(SimpleEchoTool()))
+    try:
+        out = tool.execute(
+            code="const r = await tools.echo({value: 'hello'}); return r;",
+            timeout=30,
+        )
+    finally:
+        restore_final_tools(prev)
+    assert out == "hello"
+
+
+_OUTPUT_PINS = [
+    pytest.param(
+        [Event(kind="text", value="first"), Event(kind="text", value="second")],
+        "returned",
+        True,
+        "first\nsecond\nreturned",
+        None,
+        id="text-joining",
+    ),
+    pytest.param([], "", False, "", None, id="null-return"),
+    pytest.param([], "", True, "", None, id="empty-value"),
+    pytest.param(
+        [Event(kind="call", name="errors", args={})],
+        "v",
+        True,
+        "v",
+        True,
+        id="normal-tool-error",
+    ),
+    pytest.param(
+        [Event(kind="text", value="A" * 300000)],
+        "",
+        True,
+        "A" * 300000 + "\n",
+        None,
+        id="large-result-preserved-for-outer-offload",
+    ),
+]
+
+
+@pytest.mark.parametrize("events,final_value,has_value,expected,call_ok", _OUTPUT_PINS)
+def test_output_contract_pins(events, final_value, has_value, expected, call_ok):
+    sb = FakeSandbox(events, final_value=final_value, has_value=has_value)
+    tool = CodeModeTool(sandbox=sb)
+    prev = set_final_tools(tool_set(SimpleEchoTool(), ErrorTool()))
+    try:
+        out = tool.execute(code="x")
+    finally:
+        restore_final_tools(prev)
+    assert out == expected
+    if call_ok is not None:
+        assert sb.received[-1].ok is call_ok
+        assert sb.received[-1].value == "error: it failed"

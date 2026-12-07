@@ -105,3 +105,19 @@ def test_clamp_timeout_bounds():
     assert clamp_timeout(0.1, 120.0) == 1.0
     assert clamp_timeout("inf", 120.0) == 120.0
     assert clamp_timeout(None, 30.0) == 30.0
+
+
+def test_concurrency_setting_defaults_and_clamps():
+    assert load(_FakeSettings({})).max_concurrent_calls == 4
+    for value in (None, "invalid", float("inf"), float("nan")):
+        assert (
+            load(_FakeSettings({"max_concurrent_calls": value})).max_concurrent_calls
+            == 4
+        )
+    assert load(_FakeSettings({"max_concurrent_calls": 0})).max_concurrent_calls == 1
+    assert load(_FakeSettings({"max_concurrent_calls": 17})).max_concurrent_calls == 16
+
+
+def test_codemode_config_preserves_three_positional_arguments():
+    config = CodemodeConfig(True, 30.0, 1000)
+    assert config.max_concurrent_calls == 4

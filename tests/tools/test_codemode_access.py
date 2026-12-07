@@ -280,3 +280,43 @@ def test_tool_predicates():
     assert OnlyTool.is_direct_call_target() is False
     assert NormTool.is_visible_to_model() is True
     assert NormTool.is_direct_call_target() is True
+
+
+def test_server_script_table_excludes_only_tools():
+    from wichy.tools.codemode.access import (
+        restore_final_tools,
+        server_execution_scope,
+        set_final_tools,
+    )
+    from wichy.tools.codemode.tool import CodeModeTool
+    from wichy.tools.codemode.config import CodemodeConfig
+    from unittest.mock import patch
+    from wichy.tools.base import BaseTool, ParametersModel
+
+    class P(ParametersModel):
+        pass
+
+    class LocalTool(BaseTool):
+        description = "local"
+        parameters_model = P
+
+        def __init__(self, name, access):
+            self.name = name
+            self.codemode = access
+
+        def execute(self, *args, **kwargs):
+            return self.name
+
+    yes = LocalTool("yes", CodeModeAccess.YES)
+    only = LocalTool("only", CodeModeAccess.ONLY)
+    previous = set_final_tools([yes, only])
+    try:
+        with patch(
+            "wichy.tools.codemode.tool.load_codemode_config",
+            return_value=CodemodeConfig(True, 120.0, 200000),
+        ):
+            with server_execution_scope():
+                assert CodeModeTool()._script_table() == [yes]
+            assert set(CodeModeTool()._script_table()) == {yes, only}
+    finally:
+        restore_final_tools(previous)

@@ -43,6 +43,20 @@ class DangerousTool(BaseTool):
         return f"dangerous result with {kwargs}"
 
 
+class OnlyTool(BaseTool):
+    name = "only_tool"
+    description = "Script only"
+    parameters_model = FakeParams
+    needs_verification_in_api = True
+
+    from wichy.tools.codemode.access import CodeModeAccess
+
+    codemode = CodeModeAccess.ONLY
+
+    def execute(self, **kwargs) -> str:
+        raise AssertionError("direct execution must not run")
+
+
 class MockContext:
     def __init__(self, path: Path):
         self._path = path
@@ -138,6 +152,13 @@ class TestListTools:
         assert "schema" in data["tools"][0]
         assert "description" in data["tools"][0]
 
+    def test_list_tools_hides_only(self, client):
+        set_active_session(
+            MockSession(root_agent=MockRootAgent(tools=[FakeTool(), OnlyTool()]))
+        )
+        response = client.get("/server/api/tools")
+        assert [tool["name"] for tool in response.get_json()["tools"]] == ["fake_tool"]
+
 
 class TestExecuteTool:
     def test_execute_no_session(self, client):
@@ -145,6 +166,15 @@ class TestExecuteTool:
         assert response.status_code == 503
         data = json.loads(response.data)
         assert data["error"] == "no active root agent"
+
+    def test_only_execution_is_unknown_before_verification(self, client):
+        set_active_session(MockSession(root_agent=MockRootAgent(tools=[OnlyTool()])))
+        response = client.post(
+            "/server/api/tools/execute",
+            json={"name": "only_tool", "arguments": {"command": "x"}},
+        )
+        assert response.status_code == 404
+        assert response.get_json() == {"error": "tool not found"}
 
     def test_execute_missing_name(self, client):
         agent = MockRootAgent(tools=[FakeTool()])

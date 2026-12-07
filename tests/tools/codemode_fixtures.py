@@ -62,7 +62,7 @@ class FakeSandbox(Sandbox):
     """
 
     def __init__(
-        self, events: list[Event], final_value: str = "", has_value: bool | None = None
+        self, events: list[Event], final_value: str = "", has_value: bool = True
     ) -> None:
         self._events = events
         self._final_value = final_value
@@ -86,10 +86,7 @@ class FakeSandbox(Sandbox):
         if last is not None and not last.ok:
             yield Event(kind="done", error=last.error)
         else:
-            if self._has_value is None:
-                has_value = bool(self._final_value)
-            else:
-                has_value = self._has_value
+            has_value = True if self._has_value is None else self._has_value
             yield Event(kind="done", value=self._final_value, has_value=has_value)
 
 
