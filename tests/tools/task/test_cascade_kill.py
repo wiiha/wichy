@@ -311,6 +311,9 @@ class TestRealTaskToolPath:
         # The spawned agent instantiates its own InnerTool (TaskAgent
         # __init__ calls each tool class), so the busy-wait events must
         # be CLASS-LEVEL, shared across instances.
+        # The name must stay "read_file" (Explore whitelists real tool names),
+        # so this class overwrites _registry["read_file"] at definition time;
+        # the autouse registry fixture in tests/conftest.py restores it.
         class InnerTool(BaseTool):
             name = "read_file"  # an Explore-agent-allowed tool name
             description = "inner tool that busy-waits"

@@ -46,10 +46,23 @@ globalThis.__run = function(src) {
   const tools = Object.freeze(
     Object.assign(Object.create(null), globalThis.__TOOLS_RAW || {})
   );
-  const text = (v) => ht(typeof v === "string" ? v : JSON.stringify(v));
-  const console = { log: (...xs) => ht(
-    xs.map(x => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")
-  ) };
+  const san = (s) => s.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    (m) => "\\u" + m.charCodeAt(0).toString(16)
+  );
+  const enc = (v) => {
+    if (typeof v === "string") return san(v);
+    if (typeof v === "undefined") return "undefined";
+    if (typeof v === "function") return "[function]";
+    if (typeof v === "number" && !Number.isFinite(v)) return String(v);
+    if (typeof v === "bigint") return String(v);
+    let s;
+    try { s = JSON.stringify(v); }
+    catch (e) { return "[unserialisable: " + ((e && e.message) || e) + "]"; }
+    return s === undefined ? san(String(v)) : san(s);
+  };
+  const text = (v) => ht(enc(v));
+  const console = { log: (...xs) => ht(xs.map(enc).join(" ")) };
   delete globalThis.__TOOLS_RAW;
   delete globalThis.__host_text;
   delete globalThis.__host_done;
@@ -68,7 +81,7 @@ globalThis.__run = function(src) {
   fn(tools, text, console).then(
     (v) => {
       const hv = (v !== undefined && v !== null);
-      hd(true, hv ? (typeof v === "string" ? v : JSON.stringify(v)) : "", hv, null, null);
+      hd(true, hv ? enc(v) : "", hv, null, null);
     },
     (e) => hd(false, "", false, (e && e.name) ? String(e.name) : "Error",
                (e && e.message !== undefined) ? String(e.message) : String(e))
@@ -139,7 +152,11 @@ def _clip(value: str) -> str:
     return kept + f"\n[truncated: {len(raw)} bytes]"
 
 
-def _emit_text(v: str, acc: dict[str, int], max_output: int) -> None:
+def _emit_text(v: Any, acc: dict[str, int], max_output: int) -> None:
+    # The JS side encodes, but the bridge can still deliver None for a value
+    # that JSON cannot represent. Never raise here: an exception inside a host
+    # callable surfaces as an opaque quickjs SystemError and kills the run.
+    v = "undefined" if v is None else str(v)
     acc["n"] += len(v)
     if acc["n"] > max_output:
         _write(
@@ -158,19 +175,61 @@ def _emit_text(v: str, acc: dict[str, int], max_output: int) -> None:
 
 def _emit_call(ctx: Any, name: Any, args: Any) -> Any:
     call_id = _next_id()
-    if hasattr(args, "json"):
-        arg_str = args.json()
-    else:
-        arg_str = json.dumps(args if isinstance(args, dict) else {})
+    try:
+        if hasattr(args, "json"):
+            arg_str = args.json()
+        elif isinstance(args, dict):
+            arg_str = json.dumps(args)
+        elif args is None:
+            arg_str = "{}"
+        else:
+            return _rejected(
+                ctx,
+                "TypeError",
+                f"arguments for {str(name)!r} must be an object, got {type(args).__name__}",
+            )
+        if not isinstance(arg_str, str):
+            return _rejected(
+                ctx,
+                "TypeError",
+                f"arguments for {str(name)!r} are not serialisable",
+            )
+        parsed = json.loads(arg_str)
+        if not isinstance(parsed, dict):
+            return _rejected(
+                ctx,
+                "TypeError",
+                f"arguments for {str(name)!r} must be an object, got {type(parsed).__name__}",
+            )
+    except Exception as e:
+        return _rejected(
+            ctx,
+            "TypeError",
+            f"arguments for {str(name)!r} are not serialisable: {e}",
+        )
+    if len(arg_str.encode("utf-8", "replace")) > _MAX_BRIDGE_BYTES - 4096:
+        return _rejected(
+            ctx,
+            "TypeError",
+            f"arguments for {str(name)!r} exceed the {_MAX_BRIDGE_BYTES} byte limit",
+        )
     _write(
         {
             "type": "call",
             "id": call_id,
             "name": str(name),
-            "args": _clip(arg_str),
+            "args": arg_str,
         }
     )
     return ctx.eval(f"__promise({json.dumps(call_id)})")
+
+
+def _rejected(ctx: Any, etype: str, message: str) -> Any:
+    """Reject the pending promise immediately, without a parent round trip."""
+    return ctx.eval(
+        f"(() => {{ const e = new TypeError({json.dumps(message)});"
+        f" e.name = {json.dumps(etype)}; return Promise.reject(e); }})()"
+    )
 
 
 def _build_context(
@@ -215,7 +274,7 @@ def _expose_tools(ctx: Any, table_names: list[str]) -> None:
             f"globalThis.__TOOLS_RAW[{json.dumps(name)}] = globalThis.__tool_{name};"
         )
 
-    def generic_call(name: Any, args: Any) -> Any:
+    def generic_call(name: Any, args: Any = None) -> Any:
         return _emit_call(ctx, name, args)
 
     ctx.add_callable("__tool_generic", generic_call)

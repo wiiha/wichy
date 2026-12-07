@@ -14,9 +14,11 @@ Event stream from ``Sandbox.run``:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Generator, Optional, Union, cast
@@ -25,6 +27,8 @@ from wichy.tools.codemode.config import (
     CODEMODE_CHILD_MEMORY_BYTES,
     CODEMODE_MAX_BRIDGE_BYTES,
 )
+
+_log = logging.getLogger(__name__)
 
 _CHILD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "child.py")
 
@@ -108,13 +112,13 @@ class NullSandbox(Sandbox):
 class QuickJsSandbox(Sandbox):
     """Spawns the standalone child and bridges JSON lines to it."""
 
-    def _spawn(self) -> Optional["subprocess.Popen[Any]"]:
+    def _spawn(self, stderr: Any) -> Optional["subprocess.Popen[Any]"]:
         try:
             return subprocess.Popen(
                 [sys.executable, _CHILD_PATH],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=stderr,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -134,17 +138,6 @@ class QuickJsSandbox(Sandbox):
                 record.set_process(proc)
         except Exception:
             pass
-
-    def _start_stderr_drain(self, proc: "subprocess.Popen[Any]") -> None:
-        def _drain(pipe: Any) -> None:
-            try:
-                for _ in pipe:
-                    pass
-            except Exception:
-                pass
-
-        if proc.stderr is not None:
-            threading.Thread(target=_drain, args=(proc.stderr,), daemon=True).start()
 
     def _parse_line(
         self, proc: "subprocess.Popen[Any]"
@@ -192,8 +185,10 @@ class QuickJsSandbox(Sandbox):
     def run(
         self, code: str, table: list[str], limits: Limit, state: RunState
     ) -> Generator[Event, Any, None]:
-        proc = self._spawn()
+        stderr = tempfile.TemporaryFile(mode="w+", errors="replace")
+        proc = self._spawn(stderr)
         if proc is None:
+            stderr.close()
             yield Event(
                 kind="done",
                 error={"type": "ChildStart", "message": "spawn failed"},
@@ -201,7 +196,6 @@ class QuickJsSandbox(Sandbox):
             return
 
         self._register_process(proc)
-        self._start_stderr_drain(proc)
 
         finished = threading.Event()
         watchdog = threading.Thread(
@@ -275,6 +269,14 @@ class QuickJsSandbox(Sandbox):
         finally:
             finished.set()
             _terminate(proc)
+            try:
+                stderr.seek(0)
+                tail = stderr.read()
+                if tail:
+                    _log.warning("codemode child stderr: %s", tail.strip()[-2000:])
+            except Exception:
+                pass
+            stderr.close()
 
         # EOF without a done frame: timeout, crash, or a broken bridge.
         yield Event(

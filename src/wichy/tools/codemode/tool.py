@@ -11,7 +11,7 @@ import json
 import re
 import threading
 import time
-from typing import Any, Generator, Iterable, Optional
+from typing import Any, Generator, Iterable, NamedTuple, Optional
 
 from pydantic import Field
 
@@ -41,6 +41,59 @@ class CodeModeParameters(ParametersModel):
 
 _PATH_RE = re.compile(r"(/[\w.\-]+){2,}")
 
+# Names a script already binds. A tool with one of these names cannot be
+# exposed as the same dotted identifier.
+_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_SCRIPT_RESERVED = frozenset(
+    {"call", "text", "console", "tools", "constructor", "__proto__", "prototype"}
+)
+
+
+class _ScriptEntry(NamedTuple):
+    script_name: str
+    tool: Any
+
+
+def _scrub_ident(name: str) -> str:
+    """Turn any tool name into a JavaScript identifier."""
+    base = re.sub(r"[^A-Za-z0-9_$]", "_", name) or "tool"
+    if not _IDENT_RE.match(base):
+        base = "_" + base
+    return base
+
+
+def script_entries(tools: Iterable[Any]) -> list["_ScriptEntry"]:
+    """Map tools to the names a script uses, keeping every tool reachable.
+
+    An identifier-safe name that no script global uses keeps its name. Every
+    other name gets a deterministic alias. Nothing is dropped, so
+    ``Object.keys(tools)`` lists exactly the tools a script can call.
+    When two tools share a real name, only the first keeps that name as a
+    ``tools.call`` route; the other is reachable by its alias.
+    """
+    tools = list(tools)
+    taken: set[str] = set(_SCRIPT_RESERVED)
+    claimed: dict[int, str] = {}
+    # Phase 1: identifier-safe, non-reserved real names claim themselves once.
+    for idx, t in enumerate(tools):
+        if _IDENT_RE.match(t.name) and t.name not in taken:
+            taken.add(t.name)
+            claimed[idx] = t.name
+    # Phase 2: every other tool gets a deterministic, collision-free alias.
+    entries: list[_ScriptEntry] = []
+    for idx, t in enumerate(tools):
+        if idx in claimed:
+            entries.append(_ScriptEntry(claimed[idx], t))
+            continue
+        base = _scrub_ident(t.name)
+        name, i = base, 2
+        while name in taken:
+            name = f"{base}_{i}"
+            i += 1
+        taken.add(name)
+        entries.append(_ScriptEntry(name, t))
+    return entries
+
 
 def _scrub_path(text: str) -> str:
     return _PATH_RE.sub("<path>", text)[:200]
@@ -61,6 +114,10 @@ def _safe_msg(exc: BaseException) -> str:
 
 def _truncated(reason: str) -> str:
     return f"[truncated: {reason}]"
+
+
+def _limit_marker(kind: str, value: str) -> str:
+    return _truncated(f"{kind} {value}")
 
 
 class CodeModeTool(BaseTool):
@@ -123,9 +180,19 @@ class CodeModeTool(BaseTool):
         )
         deadline = time.monotonic() + timeout
 
-        table_tools = self._script_table()
-        names = [t.name for t in table_tools]
-        by_name = {t.name: t for t in table_tools}
+        entries = script_entries(self._script_table())
+        names = [e.script_name for e in entries]
+        # Script names are always unique. A real name is also registered as a
+        # second route, but only the first tool claiming a real name wins, so a
+        # duplicate real name never silently overwrites a script route.
+        by_name: dict[str, BaseTool] = {}
+        for e in entries:
+            by_name[e.script_name] = e.tool
+        real_names = {e.tool.name for e in entries}
+        for e in entries:
+            if e.tool.name not in real_names or e.script_name == e.tool.name:
+                continue
+            by_name.setdefault(e.tool.name, e.tool)
 
         state = RunState()
         buffer: list[str] = []
@@ -135,17 +202,20 @@ class CodeModeTool(BaseTool):
         )
         if event is not None:
             if event.timed_out:
-                buffer.append(_truncated(f"timeout after {timeout:g}s"))
+                buffer.append(_limit_marker("timeout after", f"{timeout:g}s"))
             elif event.error is not None:
                 if event.error.get("type") == "OutputCap":
-                    buffer.append(_truncated(event.error.get("message", "")))
+                    buffer.append(
+                        _limit_marker(
+                            "output exceeded", f"{limits.max_output_chars} chars"
+                        )
+                    )
                 else:
                     buffer.append(_sanitize_error(event.error))
             elif event.has_value:
                 buffer.append(event.value)
 
-        final_text = "\n".join(buffer)
-        return self._cap(final_text, limits.max_output_chars)
+        return "\n".join(buffer)
 
     def _drive(
         self,
@@ -183,7 +253,7 @@ class CodeModeTool(BaseTool):
                     )
                     if result is None:
                         gen.close()
-                        buffer.append(_truncated(f"timeout after {timeout:g}s"))
+                        buffer.append(_limit_marker("timeout after", f"{timeout:g}s"))
                         return None
                     event = gen.send(result)
                 else:
@@ -290,14 +360,6 @@ class CodeModeTool(BaseTool):
         elif not isinstance(value, str):
             value = json.dumps(value, ensure_ascii=True)
         return CallResult(ok=True, value=value)
-
-    def _cap(self, text: str, max_chars: int) -> str:
-        if len(text) <= max_chars:
-            return text
-        return (
-            text[:max_chars] + "\n" + _truncated(f"output exceeded {max_chars} chars")
-        )
-
 
 def warn_unreachable_only_tools(tools: Iterable[BaseTool]) -> None:
     if load_codemode_config().enabled:

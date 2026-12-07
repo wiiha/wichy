@@ -20,9 +20,18 @@ from wichy.tools.codemode.sandbox import (
     NullSandbox,
 )
 
-REAL = os.environ.get("WICHY_CODEMODE_REAL") == "1"
+def _quickjs_available() -> bool:
+    try:
+        import quickjs  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+REAL = os.environ.get("WICHY_CODEMODE_REAL") != "0" and _quickjs_available()
 real = pytest.mark.skipif(
-    not REAL, reason="real backend; set WICHY_CODEMODE_REAL=1 and install quickjs"
+    not REAL, reason="real backend; install quickjs (or unset WICHY_CODEMODE_REAL=0)"
 )
 
 
@@ -317,13 +326,10 @@ class _StubSandbox(QuickJsSandbox):
     def __init__(self, data: str) -> None:
         self._data = data
 
-    def _spawn(self):
+    def _spawn(self, stderr):
         return _FakeProc(self._data)
 
     def _register_process(self, proc):
-        pass
-
-    def _start_stderr_drain(self, proc):
         pass
 
 
@@ -392,3 +398,192 @@ def test_oversized_line_rejected_even_with_newline():
     except ValueError:
         return
     raise AssertionError("oversized line was accepted")
+
+
+@real
+def test_text_undefined_emits_undefined_and_continues():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    st = RunState()
+    gen = sb.run('text("a"); text(undefined); text("b");', [], Limit(10, 200000, 1000), st)
+    texts = []
+    ev = next(gen)
+    while ev.kind != "done":
+        if ev.kind == "text":
+            texts.append(ev.value)
+            ev = next(gen)
+        elif ev.kind == "call":
+            ev = gen.send(CallResult(ok=True, value="x"))
+        else:
+            ev = next(gen)
+    assert texts == ["a", "undefined", "b"]
+    assert ev.error is None
+
+
+@real
+def test_function_argument_rejects_without_killing_run():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    gen = sb.run(
+        'try { await tools.call("echo", (() => 1)); }'
+        ' catch (e) { text("caught:" + e.name); } text("after");',
+        ["echo"],
+        Limit(10, 200000, 1000),
+        RunState(),
+    )
+    texts = []
+    ev = next(gen)
+    while ev.kind != "done":
+        if ev.kind == "text":
+            texts.append(ev.value)
+            ev = next(gen)
+        elif ev.kind == "call":
+            ev = gen.send(CallResult(ok=True, value="x"))
+        else:
+            ev = next(gen)
+    assert ev.error is None
+    assert texts == ["caught:TypeError", "after"]
+
+
+@real
+def test_no_argument_call_rejects_without_killing_run():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    gen = sb.run(
+        'const r = await tools.call("echo"); text("ran:" + r);',
+        ["echo"],
+        Limit(10, 200000, 1000),
+        RunState(),
+    )
+    texts = []
+    ev = next(gen)
+    while ev.kind != "done":
+        if ev.kind == "text":
+            texts.append(ev.value)
+            ev = next(gen)
+        elif ev.kind == "call":
+            ev = gen.send(CallResult(ok=True, value="ok"))
+        else:
+            ev = next(gen)
+    assert ev.error is None
+    assert texts == ["ran:ok"]
+
+
+@real
+def test_array_argument_rejects_without_killing_run():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    gen = sb.run(
+        'try { await tools.call("echo", [1, 2]); }'
+        ' catch (e) { text("caught:" + e.name); } text("after");',
+        ["echo"],
+        Limit(10, 200000, 1000),
+        RunState(),
+    )
+    texts = []
+    ev = next(gen)
+    while ev.kind != "done":
+        if ev.kind == "text":
+            texts.append(ev.value)
+            ev = next(gen)
+        elif ev.kind == "call":
+            ev = gen.send(CallResult(ok=True, value="x"))
+        else:
+            ev = next(gen)
+    assert ev.error is None
+    assert texts == ["caught:TypeError", "after"]
+
+
+@real
+def test_return_value_encoded_for_non_json_types():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    for code, expected in (
+        ("return NaN;", "NaN"),
+        ("return 10n;", "10"),
+    ):
+        sb = QuickJsSandbox()
+        gen = sb.run(code, [], Limit(10, 200000, 1000), RunState())
+        ev = next(gen)
+        while ev.kind != "done":
+            ev = gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+        assert ev.error is None, (code, ev.error)
+        assert ev.value == expected, (code, ev.value)
+
+
+@real
+def test_lone_surrogate_text_does_not_kill_run():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    gen = sb.run('text("\\ud800"); text("after");', [], Limit(10, 200000, 1000), RunState())
+    texts = []
+    ev = next(gen)
+    while ev.kind != "done":
+        if ev.kind == "text":
+            texts.append(ev.value)
+            ev = next(gen)
+        elif ev.kind == "call":
+            ev = gen.send(CallResult(ok=True, value="x"))
+        else:
+            ev = next(gen)
+    assert ev.error is None
+    assert texts == ["\\ud800", "after"]
+
+
+@real
+def test_lone_surrogate_return_does_not_kill_run():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    gen = sb.run('return "\\ud800";', [], Limit(10, 200000, 1000), RunState())
+    ev = next(gen)
+    while ev.kind != "done":
+        ev = gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+    assert ev.error is None
+    assert ev.value == "\\ud800"
+
+
+@real
+def test_valid_surrogate_pair_survives():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    gen = sb.run('return "\\u{1F600}";', [], Limit(10, 200000, 1000), RunState())
+    ev = next(gen)
+    while ev.kind != "done":
+        ev = gen.send(CallResult(ok=True, value="x")) if ev.kind == "call" else next(gen)
+    assert ev.error is None
+    assert ev.value == "\U0001F600"
+
+
+@real
+def test_oversized_arguments_reject_not_empty():
+    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
+
+    sb = QuickJsSandbox()
+    code = (
+        'const big = "A".repeat(10500000);'
+        ' try { await tools.call("echo", { big: big }); text("ran"); }'
+        ' catch (e) { text("caught:" + e.name); }'
+    )
+    gen = sb.run(code, ["echo"], Limit(30, 40000000, 1000), RunState())
+    texts = []
+    calls = 0
+    ev = next(gen)
+    while ev.kind != "done":
+        if ev.kind == "text":
+            texts.append(ev.value)
+            ev = next(gen)
+        elif ev.kind == "call":
+            calls += 1
+            ev = gen.send(CallResult(ok=True, value="ok"))
+        else:
+            ev = next(gen)
+    assert ev.error is None
+    assert calls == 0
+    assert texts == ["caught:TypeError"]

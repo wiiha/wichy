@@ -23,8 +23,19 @@ from codemode_fixtures import (
     tool_set,
 )
 
+
+def _quickjs_available() -> bool:
+    try:
+        import quickjs  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
 real = pytest.mark.skipif(
-    os.environ.get("WICHY_CODEMODE_REAL") != "1", reason="real backend"
+    os.environ.get("WICHY_CODEMODE_REAL") == "0" or not _quickjs_available(),
+    reason="real backend; install quickjs (or unset WICHY_CODEMODE_REAL=0)",
 )
 
 
@@ -132,7 +143,7 @@ def test_fanout_cap_fails_run():
     assert len(sb.received) == 1000
 
 
-def test_output_cap():
+def test_large_output_returned_whole_for_offload():
     sb = FakeSandbox([Event(kind="text", value="A" * 300000)], final_value="")
     tool = CodeModeTool(sandbox=sb)
     prev = set_final_tools(tool_set(SimpleEchoTool()))
@@ -140,8 +151,25 @@ def test_output_cap():
         out = tool.execute(code="x")
     finally:
         restore_final_tools(prev)
-    assert len(out) < 300000
-    assert out.endswith("chars]")
+    assert out.count("A") == 300000
+    assert "[truncated" not in out
+
+
+def test_output_cap_marker_appended():
+    sb = FakeSandbox(
+        [
+            Event(kind="text", value="A" * 10),
+            Event(kind="done", error={"type": "OutputCap", "message": ""}),
+        ]
+    )
+    tool = CodeModeTool(sandbox=sb)
+    prev = set_final_tools(tool_set(SimpleEchoTool()))
+    try:
+        out = tool.execute(code="x")
+    finally:
+        restore_final_tools(prev)
+    assert out.count("[truncated") == 1
+    assert out.endswith("[truncated: output exceeded 200000 chars]")
 
 
 @real
@@ -281,3 +309,67 @@ def test_enabled_native_tools_are_script_callable():
         assert tools[name].codemode is CodeModeAccess.YES, name
     for name in ("bash", "write_file", "read_note", "task", "ask_user_question"):
         assert tools[name].codemode is CodeModeAccess.NO, name
+
+
+def test_script_entries_real_name_not_stolen_by_alias():
+    from wichy.tools.codemode.tool import script_entries
+
+    class T:
+        def __init__(self, n):
+            self.name = n
+
+    entries = script_entries([T("read-file"), T("read_file")])
+    mapping = {e.tool.name: e.script_name for e in entries}
+    assert mapping["read_file"] == "read_file"
+    assert mapping["read-file"] != "read_file"
+
+
+def test_script_entries_proto_names_are_aliased_not_dropped():
+    from wichy.tools.codemode.tool import script_entries
+
+    class T:
+        def __init__(self, n):
+            self.name = n
+
+    names = [T("__proto__"), T("constructor"), T("prototype"), T("good")]
+    entries = script_entries(names)
+    script_names = [e.script_name for e in entries]
+    assert len(script_names) == 4
+    assert script_names.count("good") == 1
+    for forbidden in ("__proto__", "constructor", "prototype"):
+        assert forbidden not in script_names
+
+
+def test_duplicate_real_names_get_distinct_script_names():
+    from wichy.tools.codemode.tool import script_entries
+
+    class T:
+        def __init__(self, n):
+            self.name = n
+
+    entries = script_entries([T("x"), T("x")])
+    script_names = [e.script_name for e in entries]
+    assert len(set(script_names)) == 2
+
+
+def test_by_name_duplicate_real_name_keeps_first_tool_call_route():
+    from wichy.tools.codemode.tool import script_entries
+
+    class T:
+        def __init__(self, n, tag):
+            self.name = n
+            self.tag = tag
+
+    entries = script_entries([T("x", "first"), T("x", "second")])
+    by_name = {}
+    for e in entries:
+        by_name[e.script_name] = e.tool
+    real_names = {e.tool.name for e in entries}
+    for e in entries:
+        if e.tool.name not in real_names or e.script_name == e.tool.name:
+            continue
+        by_name.setdefault(e.tool.name, e.tool)
+    assert by_name["x"].tag == "first"
+    second_entry = [e for e in entries if e.tool.tag == "second"][0]
+    assert by_name[second_entry.script_name].tag == "second"
+    assert second_entry.script_name != "x"

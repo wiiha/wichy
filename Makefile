@@ -65,8 +65,7 @@ test-e2e:
 	$(VENV_ACTIVATE) pytest tests/e2e/ -o addopts= -m e2e
 
 test-codemode-real:
-	@echo "Installing quickjs pin, then running the real-backend Code Mode tests..."
-	$(VENV_ACTIVATE) pip install "quickjs==1.19.4"
+	@echo "Running the real-backend Code Mode tests..."
 	$(VENV_ACTIVATE) WICHY_CODEMODE_REAL=1 pytest tests/tools/ -o addopts= -k codemode -m "not e2e"
 
 # Build package (sequential: clean first, then wheel, then sdist)
@@ -153,7 +152,7 @@ typecheck:
 	$(VENV_ACTIVATE) mypy src/
 
 # All quality gates: lint + typecheck + test
-check: lint typecheck test
+check: lint typecheck test test-codemode-real
 	@echo "All checks complete."
 
 # Quick development cycle: install, test, build

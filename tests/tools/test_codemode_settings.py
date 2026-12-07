@@ -25,7 +25,7 @@ class _FakeSettings:
 
 
 def test_default_settings_disabled():
-    s = load()
+    s = load(_FakeSettings({}))
     assert s.enabled is False
     assert s.timeout_seconds == 120.0
     assert s.max_output_chars == 200000

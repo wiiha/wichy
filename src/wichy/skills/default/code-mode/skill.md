@@ -76,9 +76,15 @@ no other tools opted in -- use a direct tool call instead.
 
 Read several files and return only the ones that mention a term:
 
+`glob` returns a human-readable listing, not bare paths. Line 1 is a
+header; every later line is `<n>. <path> (modified: <mtime>)`. Strip both
+decorations before you use the path:
+
 ```javascript
 const paths = (await tools.glob({ pattern: "src/**/*.py", limit: 20 }))
-  .split("\n").filter(Boolean);
+  .split("\n")
+  .filter((l) => /^\d+\.\s/.test(l))
+  .map((l) => l.replace(/^\d+\.\s+/, "").replace(/\s+\(modified: [\d.]+\)$/, ""));
 const hits = [];
 for (const p of paths) {
   const body = await tools.read_file({ path: p, limit: 200 });
@@ -86,6 +92,10 @@ for (const p of paths) {
 }
 text(hits.join("\n") || "no matches");
 ```
+
+`read_file` returns `cat -n` text, so every line has a line number and two
+spaces before the content. `includes()` and `match()` work; absolute character
+offsets do not.
 
 Fan out DuckDB queries and combine results:
 
@@ -112,15 +122,21 @@ text(JSON.stringify({ tables, rows }));
   ```
 
   If `available` is empty, no other tool opted in -- use direct tool calls.
-  A tool you expect but do not see is set to `NO`: call it directly instead.
+  A tool you expect but do not see is not script-callable: call it directly
+  instead. A tool whose name is not a JavaScript identifier (for example
+  `my-server_read-file`) appears under an alias with non-identifier
+  characters replaced by `_` (`my_server_read_file`). Its original name still
+  works through `tools.call`.
 - **No host access.** There is no `require`, filesystem, network, process,
   or timer API. The only globals are `tools`, `text`, and `console`.
   `tools` is frozen -- you cannot add or override entries.
 - **Calls run on a worker thread.** Tools that assume the main thread may
   not work.
-- **No result offload inside a script.** A large nested result is capped at
-  `max_output_chars` (default 200000), not offloaded. Only the outer result
-  can offload.
+- **No result offload inside a script.** A nested tool result arrives whole,
+  so pass `limit` or `offset` to `read_file` and use `limit` on `glob` to keep
+  memory small. `text()` output is bounded by the runtime guard
+  (`max_output_chars`, default 200000); the final result is not truncated by
+  the tool -- a large result is offloaded like any other tool result.
 - **Budget.** Up to 1000 tool calls. `timeout` is clamped to 1..600 s
   (default 120). Keep a loop bounded; a long loop can hit the deadline.
 - **Errors.** `tools.call` on an unknown name rejects the Promise.
