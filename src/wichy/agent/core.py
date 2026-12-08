@@ -341,7 +341,7 @@ class AgentCore(ABC):
         Returns:
             Tuple of (tool_result_message, multimodal_content_parts or None)
         """
-        from wichy.tools.codemode.access import final_tools_scope
+        from wichy.tools.codemode.access import final_tools_scope, is_direct_exposed
 
         # Sentinel: distinguishes "no matching tool found" from a tool that
         # legitimately returns None. A tool returning None is a valid result
@@ -389,9 +389,9 @@ class AgentCore(ABC):
                     if tool.name.lower() == name.lower():
                         case_matches.append(tool)
 
-                if target is not None and not target.is_direct_call_target():
+                if target is not None and not is_direct_exposed(target, tools):
                     target = None
-                case_matches = [t for t in case_matches if t.is_direct_call_target()]
+                case_matches = [t for t in case_matches if is_direct_exposed(t, tools)]
                 if target is None and len(case_matches) == 1:
                     target = case_matches[0]
                 ambiguous = (
@@ -431,7 +431,7 @@ class AgentCore(ABC):
                         )
                     elif tools:
                         available = ", ".join(
-                            t.name for t in tools if t.is_visible_to_model()
+                            t.name for t in tools if is_direct_exposed(t, tools)
                         )
                         result = (
                             'There is no tool called "'

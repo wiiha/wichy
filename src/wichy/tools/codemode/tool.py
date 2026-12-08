@@ -89,7 +89,16 @@ _PATH_RE = re.compile(r"(/[\w.\-]+){2,}")
 # exposed as the same dotted identifier.
 _IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 _SCRIPT_RESERVED = frozenset(
-    {"call", "text", "console", "tools", "constructor", "__proto__", "prototype"}
+    {
+        "call",
+        "describe",
+        "text",
+        "console",
+        "tools",
+        "constructor",
+        "__proto__",
+        "prototype",
+    }
 )
 
 
@@ -168,37 +177,62 @@ class CodeModeTool(BaseTool):
     name = "codemode"
     description = (
         "Run one JavaScript async function that can call this agent's tools. "
-        "Use tools.<name>(args) or tools.call(name, args); text() and "
-        "console.log() collect output. Tip: Object.keys(tools) lists the "
-        "callable tools."
+        "Use tools.<alias>(args) or tools.call(name, args); tools.describe(name) "
+        "returns tool metadata without executing it. text() and console.log() "
+        "collect output. Tip: text(Object.keys(tools)) lists the callable tools."
     )
     description_long = (
         "Execute a single JavaScript script in an isolated subprocess and return "
         "its output. The script is the body of an async function, so top-level "
         "await works.\n\n"
-        "Call tools with `await tools.<name>({...})` (identifier names only) or "
-        '`await tools.call("name", {...})` (any name, including hyphens). Each '
-        "resolves to that tool's string result. Use `text(value)` or "
-        "`console.log(...)` to append output; the awaited return value is "
-        "appended last.\n\n"
-        "Only tools that allow script access appear in the table. There is no "
-        "require, filesystem, network, process, or timers; only `tools`, `text`, "
-        "and `console.log` exist. A nested tool error resolves as its own string; "
-        "an unknown tool rejects the Promise.\n\n"
-        "Tips:\n"
-        "- Not sure which tools exist? Call `Object.keys(tools)` first to list "
-        "the callable names before writing the rest of the script.\n"
-        "- `call` is always present as a generic dispatcher. Use "
-        '`await tools.call("name", {...})` for any tool, including names with '
-        "hyphens that cannot be a `tools.<name>` identifier.\n"
-        "- A name missing from `Object.keys(tools)` is not script-callable: "
-        "`tools.call` rejects and `tools.<name>` is not a function. Do not guess "
-        "names -- inspect the keys first.\n"
-        "- `tools` is frozen: you cannot add or override entries."
+        "Some tools are available only inside Code Mode; inspect the script "
+        "surface when a task may benefit from an external capability, and "
+        "prefer a suitable tool over a manual workaround.\n\n"
+        "Discovery:\n"
+        "- List callable names with `text(Object.keys(tools))` or "
+        "`return Object.keys(tools)`. A bare `Object.keys(tools)` expression "
+        "prints nothing.\n"
+        "- `Object.keys(tools)` includes the helper keys `call` and `describe`; "
+        "helpers are not tool names. Every other key is a callable script alias "
+        "and a valid JavaScript identifier.\n"
+        "- When a tool's purpose or arguments are unclear, describe it: "
+        "`const meta = await tools.describe('alias'); "
+        "text(JSON.stringify(meta));`. A describe result is a JavaScript object, "
+        "not a string. Describing reads metadata; it does not execute the tool.\n"
+        "- Describe only the tools a task needs. Describing every tool before "
+        "every task is not required.\n\n"
+        "Calling:\n"
+        "- Call tools with `await tools.<alias>({...})` or "
+        "`await tools.call('name', {...})`. Each nested call resolves to that "
+        "tool's string result. A real tool whose original name is `call`, "
+        "`describe`, or `text` still routes through `tools.call` and "
+        "`tools.describe` under its original name, and is also reachable by its "
+        "generated alias. When duplicate original names exist, the first table "
+        "entry owns that original-name route.\n"
+        "- An unknown alias is not a function; `tools.call` rejects. A name "
+        "missing from the keys is not script-callable. Do not guess names.\n"
+        "- `tools` is frozen: entries cannot be added or overridden.\n\n"
+        "Metadata fields returned by `tools.describe`:\n"
+        "- `name`: the unique callable script alias (a valid JavaScript "
+        "identifier).\n"
+        "- `original_name`: the canonical tool name, including any MCP server "
+        "prefix.\n"
+        "- `description`: the effective description.\n"
+        "- `parameters`: schema for the arguments the current callable contract "
+        "accepts.\n"
+        "- `input_schema`: optional original MCP input schema, when available.\n\n"
+        "Output and safety:\n"
+        "- Use `text(value)` or `console.log(...)` to append output; the awaited "
+        "return value is appended last.\n"
+        "- There is no require, filesystem, network, process, or timers; only "
+        "`tools`, `text`, and `console.log` exist.\n"
+        "- A nested tool error resolves as its own string result; an unknown tool "
+        "rejects the Promise. Concurrent calls run within the configured limit."
     )
     parameters_model = CodeModeParameters
     enable_result_offload = True
     codemode = CodeModeAccess.NO
+    provides_codemode = True
     is_task_agent_tool = False
 
     @classmethod
@@ -263,11 +297,16 @@ class CodeModeTool(BaseTool):
             state.admit_call(event.call_id, event.call_id, event.name)
             self._start_worker(event, callback, by_name, state, agent_id)
 
+        def on_describe(event: Event) -> CallResult:
+            return self._describe(event.name, entries)
+
         if outer_record is not None:
             kill_registry.attach_outer_cancel(outer_record, on_outer_cancel)
         gen: Optional[Generator[Event, Any, None]] = None
         try:
-            gen = self._sandbox.run_concurrent(code, names, limits, state, on_call)
+            gen = self._sandbox.run_concurrent(
+                code, names, limits, state, on_call, on_describe
+            )
             event = self._drive_concurrent(gen, limits, counts, buffer)
         except Exception as exc:
             event = Event(
@@ -441,16 +480,56 @@ class CodeModeTool(BaseTool):
         # so an ONLY tool can never be nested through the API.
         from wichy.tools.codemode.access import (
             get_final_tools,
+            script_table,
             server_execution_active,
         )
 
-        tools = get_final_tools() or []
-        allowed = (
-            (CodeModeAccess.YES,)
-            if server_execution_active()
-            else (CodeModeAccess.YES, CodeModeAccess.ONLY)
-        )
-        return [t for t in tools if t is not self and t.codemode in allowed]
+        return [
+            t
+            for t in script_table(get_final_tools() or [], server_execution_active())
+            if t is not self
+        ]
+
+    def _describe(self, name: str, entries: list[_ScriptEntry]) -> CallResult:
+        """Resolve metadata for one script alias or original name.
+
+        Runs on the coordinator thread. It never executes the tool, invokes a
+        hook, or touches call admission, credits, or summaries. Lookup follows
+        the same ordered table and first-entry collision rule as dispatch:
+        every unique script alias, then the first entry owning an original
+        name. Unknown / unselected / no-access names fail identically.
+        """
+        from wichy.tools.codemode.metadata import build_description
+
+        target: Optional[_ScriptEntry] = None
+        for entry in entries:
+            if entry.script_name == name:
+                target = entry
+                break
+        if target is None:
+            for entry in entries:
+                if entry.tool.name == name:
+                    target = entry
+                    break
+        if target is None:
+            return CallResult(
+                ok=False,
+                error={
+                    "type": "UnknownTool",
+                    "message": f"no tool named {name!r}",
+                },
+                result_kind="describe",
+            )
+        try:
+            payload = build_description(target)
+            value = json.dumps(payload, ensure_ascii=True)
+        except Exception as exc:
+            return CallResult(
+                ok=False,
+                error={"type": "MetadataError", "message": _safe_msg(exc)},
+                result_kind="describe",
+            )
+        return CallResult(ok=True, value=value, result_kind="describe")
 
     def _dispatch(
         self,
@@ -542,17 +621,3 @@ class CodeModeTool(BaseTool):
             state.retire_active(record)
             if not attached:
                 kill_registry.finish_call(call_id, expected_record=record)
-
-
-def warn_unreachable_only_tools(tools: Iterable[BaseTool]) -> None:
-    if load_codemode_config().enabled:
-        return
-    orphans = sorted({t.name for t in tools if t.codemode is CodeModeAccess.ONLY})
-    if not orphans:
-        return
-    from wichy.console import user_console
-
-    user_console.print(
-        f"[yellow]warning:[/yellow] codemode is disabled, but these tools "
-        f"are marked codemode-only and cannot be called: {', '.join(orphans)}"
-    )

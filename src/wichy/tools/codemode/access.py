@@ -22,6 +22,8 @@ class CodeModeAccess(Enum):
     ``NO``   -- declared to the model and directly callable, but not from a script.
     ``YES``  -- declared, directly callable, and callable from a script.
     ``ONLY`` -- callable only from a script; hidden from the model-facing list.
+                When the final tool list has no usable Code Mode provider, it
+                falls back to being directly callable.
     """
 
     NO = "no"
@@ -86,3 +88,38 @@ def server_execution_scope() -> Generator[None, None, None]:
         yield
     finally:
         _SERVER_EXECUTION.reset(token)
+
+
+def has_usable_codemode(final_tools: list[BaseTool]) -> bool:
+    """Whether the final tool list contains a usable Code Mode provider.
+
+    True iff some tool both provides Code Mode and reports itself available.
+    """
+    return any(tool.provides_codemode and tool.is_available() for tool in final_tools)
+
+
+def is_direct_exposed(tool: BaseTool, final_tools: list[BaseTool]) -> bool:
+    """Whether ``tool`` may be declared to the model and called directly.
+
+    ``NO`` and ``YES`` tools are always exposed. An ``ONLY`` tool is exposed
+    only when the final tool list has no usable Code Mode provider, so that an
+    agent without Code Mode receives a direct fallback instead of a hidden tool.
+    """
+    if tool.codemode is not CodeModeAccess.ONLY:
+        return True
+    return not has_usable_codemode(final_tools)
+
+
+def script_table(final_tools: list[BaseTool], server_execution: bool) -> list[BaseTool]:
+    """Return the tools reachable from a Code Mode script.
+
+    ``YES`` tools are always included. ``ONLY`` tools are included only when
+    this is not a server execution, since ``ONLY`` is a model-facing control and
+    is never reachable through the API. ``NO`` tools are never included.
+    """
+    return [
+        tool
+        for tool in final_tools
+        if tool.codemode is CodeModeAccess.YES
+        or (tool.codemode is CodeModeAccess.ONLY and not server_execution)
+    ]

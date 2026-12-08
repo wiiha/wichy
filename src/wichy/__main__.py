@@ -43,9 +43,6 @@ from wichy.slash_commands import SlashCommandChecker, slash_completer
 from wichy.tool_manager import ToolManager, _matches_tool_patterns
 from wichy.tools import human_verification
 from wichy.tools.base import console_tool_result
-from wichy.tools.codemode.tool import (
-    warn_unreachable_only_tools as warn_codemode_only_tools,
-)
 from wichy.tools.notes import set_scratchpad_slug
 from wichy.tools.task import console_task_agents
 from wichy.helpers.shutdown import shutdown_requested
@@ -158,7 +155,6 @@ def initialize_tools(tool_manager, selected_ra, args):
     else:
         # All tools (default)
         tools = tool_manager.create_tools(allowed="", excluded=args.not_tools)
-    warn_codemode_only_tools(tools)
     return tools
 
 

@@ -18,7 +18,11 @@ from wichy.helpers.interaction_provider import get_interaction_provider
 from wichy.helpers.verification_provider import get_verification_provider
 from wichy.tools import kill_registry
 from wichy.tools.base import BaseTool
-from wichy.tools.codemode.access import final_tools_scope, server_execution_scope
+from wichy.tools.codemode.access import (
+    final_tools_scope,
+    is_direct_exposed,
+    server_execution_scope,
+)
 from wichy.tools.task.base import (
     get_task_agent,
     get_task_agent_history_entry,
@@ -511,7 +515,7 @@ def register_routes(bp: Blueprint):
                 "schema": tool.to_function_definition(),
             }
             for tool in root_agent.tools
-            if tool.is_visible_to_model()
+            if is_direct_exposed(tool, root_agent.tools)
         ]
         return jsonify({"tools": tools})
 
@@ -530,7 +534,7 @@ def register_routes(bp: Blueprint):
             return jsonify({"error": "arguments must be an object"}), 400
 
         tool = _find_tool_by_name(root_agent.tools, name)
-        if tool is None or not tool.is_direct_call_target():
+        if tool is None or not is_direct_exposed(tool, root_agent.tools):
             # An ONLY tool is script-only. It is rejected with the same shape as
             # an unknown name, before verification, so its existence is not
             # disclosed to a direct API caller.

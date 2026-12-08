@@ -1,5 +1,6 @@
 """Tests for MCP proxy pool assembly in the `task` tool."""
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,6 +14,9 @@ from wichy.tools.registry import get_all_tools
 from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
 from wichy.tools.task_tool import TaskAgentTool
 from wichy.tools.codemode.tool import CodeModeTool
+from wichy.llm_backend import called_tool, function
+from wichy.tools.codemode.access import final_tools_scope, has_usable_codemode
+from wichy.tools.helpers import get_tool_definitions
 import wichy.tools.task.base as task_base
 
 
@@ -397,3 +401,129 @@ def test_manager_failure_falls_back_to_native_tools(
         t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
     ]
     assert not any(isinstance(t, MCPToolProxy) for t in captured[0])
+
+
+class _TaskProvider(BaseTool):
+    """A marked Code Mode provider used only in the outer root scope."""
+
+    name = "task_test_provider"
+    description = "usable Code Mode provider"
+    parameters_model = _NativeParams
+    provides_codemode = True
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return True
+
+    def __init__(self, available: bool = True) -> None:
+        self.is_available = lambda: available
+
+    def execute(self, **kwargs: Any) -> str:
+        return "provider"
+
+
+class _RecordingClient:
+    """Fake MCP client with a controlled execute path; no network."""
+
+    def __init__(self, result: str = "mcp result") -> None:
+        self.result = result
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
+        self.calls.append((tool_name, dict(arguments)))
+        return self.result
+
+
+def _task_call(name: str, call_id: str = "task-call-1", **args: Any):
+    return called_tool(
+        id=call_id,
+        type="function",
+        function=function(name=name, arguments=json.dumps(args)),
+    )
+
+
+def _task_pool(proxies: list[MCPToolProxy]) -> list[Any]:
+    native = [
+        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
+    ]
+    return native + list(proxies)
+
+
+def _selected_task(
+    definition: TaskAgentDefinitionBase, proxies: list[MCPToolProxy]
+) -> TaskAgent:
+    return _real_agent(definition, _task_pool(proxies))
+
+
+def _direct_task_call(agent: TaskAgent, name: str):
+    return agent._tool_call(agent.tools, _task_call(name))
+
+
+def test_real_task_agent_exposes_exact_selected_proxy_without_own_codemode() -> None:
+    client = _RecordingClient("mcp exact")
+    proxy = MCPToolProxy(
+        "render",
+        client,
+        {"name": "get_service", "description": "get", "inputSchema": {}},
+    )
+    provider = _TaskProvider()
+
+    # Outer root scope: usable Code Mode provider plus the selected proxy.
+    with final_tools_scope([provider, proxy]):
+        root_names = [
+            d["function"]["name"] for d in get_tool_definitions([provider, proxy])
+        ]
+        assert proxy.name not in root_names
+
+        definition = _definition("real-exact", tools=[proxy.name])
+        agent = _selected_task(definition, [proxy])
+
+        assert provider not in agent.tools
+        assert has_usable_codemode(agent.tools) is False
+
+        task_names = [d["function"]["name"] for d in get_tool_definitions(agent.tools)]
+        assert proxy.name in task_names
+
+        result, multimodal = _direct_task_call(agent, proxy.name)
+        assert multimodal is None
+        assert result["content"] == "mcp exact"
+        assert client.calls and client.calls[0][0] == "get_service"
+
+
+def test_real_task_agent_wildcard_selection_exposes_selected_proxy() -> None:
+    get_service = _proxy("render", "get_service")
+    list_services = _proxy("render", "list_services")
+    provider = _TaskProvider()
+
+    with final_tools_scope([provider, get_service, list_services]):
+        definition = _definition("real-wildcard", tools=["render_get_*"])
+        agent = _selected_task(definition, [get_service, list_services])
+
+        names = {t.name for t in agent.tools}
+        assert "render_get_service" in names
+        assert "render_list_services" not in names
+
+        task_names = [d["function"]["name"] for d in get_tool_definitions(agent.tools)]
+        assert "render_get_service" in task_names
+        assert "render_list_services" not in task_names
+
+        result, multimodal = _direct_task_call(agent, "render_get_service")
+        assert multimodal is None
+        assert result["content"] == "ok"
+
+
+def test_real_task_agent_not_tools_excludes_selected_proxy() -> None:
+    proxy = _proxy("render", "get_service")
+    provider = _TaskProvider()
+
+    with final_tools_scope([provider, proxy]):
+        definition = _definition("real-not-tools", not_tools=["render_get_*"])
+        agent = _selected_task(definition, [proxy])
+
+        assert proxy.name not in {t.name for t in agent.tools}
+        task_names = [d["function"]["name"] for d in get_tool_definitions(agent.tools)]
+        assert proxy.name not in task_names
+
+        result, multimodal = _direct_task_call(agent, proxy.name)
+        assert multimodal is None
+        assert 'There is no tool called "render_get_service"' in result["content"]

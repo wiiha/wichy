@@ -14,6 +14,7 @@ from wichy.constants import HIDE_FROM_LLM_PREFIX
 from wichy.hooks.executor import HookExecutor
 from wichy.tools import kill_registry
 from wichy.tools.codemode.access import CodeModeAccess
+from wichy.tools.codemode.metadata import filter_schema
 from wichy.tools.errors import format_error, format_tool_killed
 from wichy.tools.registry import ToolMeta
 
@@ -62,25 +63,18 @@ class BaseTool(ABC, metaclass=ToolMeta):
 
     #: Whether a Code Mode script may call this tool. NO hides it from scripts;
     #: YES exposes it; ONLY exposes it to scripts and hides it from the model.
+    #: The exposure of an ONLY tool is context-dependent: when no usable Code
+    #: Mode provider exists, it falls back to being directly exposed.
     codemode: CodeModeAccess = CodeModeAccess.NO
+
+    #: Whether this tool provides Code Mode itself. Used to decide the exposure
+    #: of ONLY tools for a given final tool list.
+    provides_codemode: bool = False
 
     @classmethod
     def is_available(cls) -> bool:
         """Whether this tool is created in the current configuration."""
         return True
-
-    # Two separate rules that coincide today: visibility decides the tool list,
-    # direct-call eligibility is the dispatch backstop for a call the model was
-    # never shown. Kept apart so either can change without the other.
-    @classmethod
-    def is_visible_to_model(cls) -> bool:
-        """Whether this tool is declared to the model."""
-        return cls.codemode is not CodeModeAccess.ONLY
-
-    @classmethod
-    def is_direct_call_target(cls) -> bool:
-        """Whether the model may call this tool directly by name."""
-        return cls.codemode is not CodeModeAccess.ONLY
 
     @abstractmethod
     def execute(self, **kwargs) -> str:
@@ -112,17 +106,21 @@ class BaseTool(ABC, metaclass=ToolMeta):
             for prop_name in schema["properties"]:
                 prop = schema["properties"][prop_name]
                 if "anyOf" in prop:
-                    x = ""
-                    for k in prop["anyOf"]:
-                        if k["type"] != "null":
-                            x += " or " + k["type"]
-
-                    if x.startswith(" or "):
-                        x = x[len(" or ") :]
-
-                    prop["type"] = x
-                    del prop["anyOf"]
-                    schema["properties"][prop_name] = prop
+                    non_null = [
+                        branch
+                        for branch in prop["anyOf"]
+                        if branch.get("type") != "null"
+                    ]
+                    # Only flatten simple type unions. Branches that use $ref
+                    # or other schema constructs must keep their anyOf intact
+                    # so the schema detail is not discarded.
+                    if non_null and all(
+                        isinstance(branch.get("type"), str) for branch in non_null
+                    ):
+                        x = " or ".join(branch["type"] for branch in non_null)
+                        prop["type"] = x
+                        del prop["anyOf"]
+                        schema["properties"][prop_name] = prop
 
         # Ensure 'required' field is present
         # Pydantic generates 'required' automatically based on Field(...) vs Field(default)
@@ -154,6 +152,24 @@ class BaseTool(ABC, metaclass=ToolMeta):
         not be written to disk, such as a script body or a secret.
         """
         return final_args
+
+    def metadata_parameters_schema(self) -> dict[str, Any]:
+        """Return a filtered, JSON-safe copy of the model-derived schema.
+
+        A fresh ``model_json_schema()`` call is deep-copied and filtered so
+        callers may mutate the result freely. Only the top-level ``title`` is
+        removed: ``anyOf``/``oneOf`` are preserved rather than flattened and no
+        ``required`` list is synthesized. Hidden properties are removed from
+        both ``properties`` and ``required`` at every depth.
+        """
+        schema = self.parameters_model.model_json_schema()
+        filtered = filter_schema(schema)
+        filtered.pop("title", None)
+        return filtered
+
+    def metadata_input_schema(self) -> Optional[dict[str, Any]]:
+        """Return the original MCP input schema, or None for native tools."""
+        return None
 
     def validate_and_execute(self, **kwargs) -> str:
         """Validate parameters and execute; never lets a kill exception escape.

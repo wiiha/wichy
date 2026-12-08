@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from flask import Blueprint, Flask
@@ -54,7 +55,26 @@ class OnlyTool(BaseTool):
     codemode = CodeModeAccess.ONLY
 
     def execute(self, **kwargs) -> str:
-        raise AssertionError("direct execution must not run")
+        return "executed only"
+
+
+class ProviderTool(BaseTool):
+    """A marked Code Mode provider with controllable availability."""
+
+    name = "provider_tool"
+    description = "Usable Code Mode provider."
+    parameters_model = FakeParams
+    provides_codemode = True
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return True
+
+    def __init__(self, available: bool = True) -> None:
+        self.is_available = lambda: available
+
+    def execute(self, **kwargs) -> str:
+        return "provider"
 
 
 class MockContext:
@@ -152,12 +172,26 @@ class TestListTools:
         assert "schema" in data["tools"][0]
         assert "description" in data["tools"][0]
 
-    def test_list_tools_hides_only(self, client):
+    def test_list_tools_hides_only_with_usable_provider(self, client):
+        set_active_session(
+            MockSession(
+                root_agent=MockRootAgent(tools=[FakeTool(), OnlyTool(), ProviderTool()])
+            )
+        )
+        response = client.get("/server/api/tools")
+        names = [tool["name"] for tool in response.get_json()["tools"]]
+        assert "only_tool" not in names
+        assert "fake_tool" in names
+        assert "provider_tool" in names
+
+    def test_list_tools_exposes_only_without_usable_provider(self, client):
         set_active_session(
             MockSession(root_agent=MockRootAgent(tools=[FakeTool(), OnlyTool()]))
         )
         response = client.get("/server/api/tools")
-        assert [tool["name"] for tool in response.get_json()["tools"]] == ["fake_tool"]
+        names = [tool["name"] for tool in response.get_json()["tools"]]
+        assert "only_tool" in names
+        assert "fake_tool" in names
 
 
 class TestExecuteTool:
@@ -167,14 +201,47 @@ class TestExecuteTool:
         data = json.loads(response.data)
         assert data["error"] == "no active root agent"
 
-    def test_only_execution_is_unknown_before_verification(self, client):
-        set_active_session(MockSession(root_agent=MockRootAgent(tools=[OnlyTool()])))
+    def test_hidden_only_execution_is_unknown_before_verification_with_provider(
+        self, client
+    ):
+        tool = OnlyTool()
+        tool.validate_and_execute = Mock(
+            side_effect=AssertionError("hidden direct execution must not run")
+        )
+        set_active_session(
+            MockSession(root_agent=MockRootAgent(tools=[tool, ProviderTool()]))
+        )
         response = client.post(
             "/server/api/tools/execute",
             json={"name": "only_tool", "arguments": {"command": "x"}},
         )
         assert response.status_code == 404
         assert response.get_json() == {"error": "tool not found"}
+        tool.validate_and_execute.assert_not_called()
+
+    def test_only_execution_requires_verification_without_usable_provider(self, client):
+        set_active_session(MockSession(root_agent=MockRootAgent(tools=[OnlyTool()])))
+
+        unverified = client.post(
+            "/server/api/tools/execute",
+            json={"name": "only_tool", "arguments": {"command": "x"}},
+        )
+        assert unverified.status_code == 403
+        assert "verification" in unverified.get_json()["error"]
+
+        verified = client.post(
+            "/server/api/tools/execute",
+            json={
+                "name": "only_tool",
+                "arguments": {"command": "x"},
+                "verified": True,
+            },
+        )
+        assert verified.status_code == 200
+        data = verified.get_json()
+        assert data["status"] == "ok"
+        assert data["tool"] == "only_tool"
+        assert data["result"] == "executed only"
 
     def test_execute_missing_name(self, client):
         agent = MockRootAgent(tools=[FakeTool()])

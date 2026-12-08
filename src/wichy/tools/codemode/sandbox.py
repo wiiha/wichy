@@ -7,6 +7,7 @@ watchdog.
 
 Event stream from ``Sandbox.run``:
     Event("call", name=..., args=...)   -- tool must ``send(CallResult(...))`` back
+    Event("describe", name=...)         -- metadata must ``send(CallResult(...))``
     Event("text", value=...)            -- tool appends; ``send(None)`` / ``next``
     Event("done", value=..., error=..., timed_out=...)  -- terminal
 
@@ -23,6 +24,7 @@ import errno
 import json
 import logging
 import os
+import re
 import selectors
 import subprocess
 import sys
@@ -51,7 +53,7 @@ class Limit:
 
 @dataclass
 class Event:
-    kind: str  # "call" | "text" | "done"
+    kind: str  # "call" | "describe" | "text" | "done"
     name: str = ""
     args: dict[str, Any] = field(default_factory=dict)
     value: str = ""
@@ -69,6 +71,9 @@ class CallResult:
     error: Optional[dict[str, str]] = None
     call_id: str = ""
     status: Optional[str] = None
+    #: "call" for an execution result; "describe" for metadata. Choosing the
+    #: result frame type keeps metadata off the execution result path.
+    result_kind: str = "call"
 
 
 @dataclass
@@ -309,13 +314,42 @@ class Sandbox:
         limits: Limit,
         state: RunState,
         on_call: Any,
+        on_describe: Any = None,
     ) -> Generator[Event, Any, None]:
-        """Serial adapter over ``run`` for sandboxes without a coordinator."""
+        """Serial adapter over ``run`` for sandboxes without a coordinator.
+
+        ``describe`` is synchronous metadata: the handler is called on this
+        thread and its result goes straight back through the generator. No
+        worker, credit, or call admission is involved.
+        """
         gen = self.run(code, table, limits, state)
         try:
             event = next(gen)
             while event.kind != "done":
-                if event.kind == "call":
+                if event.kind == "describe":
+                    result = None
+                    if on_describe is not None:
+                        try:
+                            result = on_describe(event)
+                        except Exception as exc:
+                            result = CallResult(
+                                ok=False,
+                                error={
+                                    "type": type(exc).__name__,
+                                    "message": _scrub_text(str(exc)),
+                                },
+                                result_kind="describe",
+                            )
+                    if not isinstance(result, CallResult):
+                        result = CallResult(
+                            ok=False,
+                            error=_bridge_error("no description supplied"),
+                            result_kind="describe",
+                        )
+                    result.result_kind = "describe"
+                    result.call_id = event.call_id
+                    event = gen.send(result)
+                elif event.kind == "call":
                     done = threading.Event()
                     box: dict[str, CallResult] = {}
 
@@ -490,6 +524,11 @@ def _bridge_error(message: str) -> dict[str, str]:
     return {"type": "bridge_error", "message": message}
 
 
+def _scrub_text(text: str) -> str:
+    """Short text with no absolute paths, for bridge-facing failures."""
+    return re.sub(r"(/[\w.\-]+){2,}", "<path>", text)[:200]
+
+
 def _decode_frame(
     raw: bytes,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, str]]]:
@@ -524,6 +563,11 @@ def _decode_frame(
         if args is None:
             return None, _bridge_error("call frame has invalid arguments")
         frame["_args"] = args
+    elif ftype == "describe":
+        if not isinstance(frame.get("id"), str):
+            return None, _bridge_error("describe frame missing a string id")
+        if not isinstance(frame.get("name"), str):
+            return None, _bridge_error("describe frame missing a string name")
     elif ftype == "text":
         if not isinstance(frame.get("value"), str):
             return None, _bridge_error("text frame missing a string value")
@@ -710,6 +754,46 @@ class QuickJsSandbox(Sandbox):
                         return
                     if not _write_bytes(proc, payload):
                         break
+                elif ftype == "describe":
+                    result = yield Event(
+                        kind="describe",
+                        name=frame["name"],
+                        call_id=frame["id"],
+                    )
+                    if not isinstance(result, CallResult):
+                        result = CallResult(
+                            ok=False,
+                            error=_bridge_error("no description supplied"),
+                            result_kind="describe",
+                        )
+                    result.result_kind = "describe"
+                    result.call_id = frame["id"]
+                    try:
+                        payload = _encode_frame(_result_frame(frame["id"], result))
+                    except (TypeError, ValueError):
+                        finished.set()
+                        _kill_group(proc)
+                        yield Event(
+                            kind="done",
+                            error=_bridge_error("could not encode result frame"),
+                        )
+                        return
+                    if len(payload) > CODEMODE_MAX_BRIDGE_BYTES:
+                        finished.set()
+                        _kill_group(proc)
+                        yield Event(
+                            kind="done",
+                            error={
+                                "type": "frame_too_large",
+                                "message": (
+                                    "result bridge frame exceeded "
+                                    f"{CODEMODE_MAX_BRIDGE_BYTES} bytes"
+                                ),
+                            },
+                        )
+                        return
+                    if not _write_bytes(proc, payload):
+                        break
                 elif ftype == "done":
                     finished.set()
                     cancelled = state.is_cancelled()
@@ -762,6 +846,7 @@ class QuickJsSandbox(Sandbox):
         limits: Limit,
         state: RunState,
         on_call: Any,
+        on_describe: Any = None,
     ) -> Generator[Event, Any, None]:
         stderr = tempfile.TemporaryFile(mode="w+", errors="replace")
         wake_r, wake_w = os.pipe()
@@ -1008,6 +1093,55 @@ class QuickJsSandbox(Sandbox):
                                     _completion_callback(frame["id"], enqueue),
                                 )
                             )
+                        elif ftype == "describe":
+                            # Metadata is synchronous on the coordinator
+                            # thread: it never enters pending_calls or
+                            # active_calls, consumes no credit, and is written
+                            # directly through the nonblocking queue.
+                            event = Event(
+                                kind="describe",
+                                name=frame["name"],
+                                call_id=frame["id"],
+                            )
+                            description_result: Optional[CallResult] = None
+                            if on_describe is not None:
+                                try:
+                                    description_result = on_describe(event)
+                                except Exception as exc:
+                                    description_result = CallResult(
+                                        ok=False,
+                                        error={
+                                            "type": type(exc).__name__,
+                                            "message": _scrub_text(str(exc)),
+                                        },
+                                        result_kind="describe",
+                                    )
+                            if not isinstance(description_result, CallResult):
+                                description_result = CallResult(
+                                    ok=False,
+                                    error=_bridge_error("no description supplied"),
+                                    result_kind="describe",
+                                )
+                            description_result.result_kind = "describe"
+                            description_result.call_id = frame["id"]
+                            if not queue_frame(
+                                _result_frame(frame["id"], description_result)
+                            ):
+                                terminal = frame_error(
+                                    {
+                                        "type": "frame_too_large",
+                                        "message": (
+                                            "result bridge frame exceeded "
+                                            f"{CODEMODE_MAX_BRIDGE_BYTES} bytes"
+                                        ),
+                                    }
+                                )
+                                break
+                            if write_failed:
+                                terminal = frame_error(
+                                    _bridge_error("child stdin closed")
+                                )
+                                break
                         elif ftype == "done":
                             cancelled = state.is_cancelled()
                             terminal = Event(
@@ -1192,15 +1326,16 @@ def _write_frame(proc: "subprocess.Popen[Any]", obj: dict[str, Any]) -> bool:
 
 
 def _result_frame(call_id: str, result: CallResult) -> dict[str, Any]:
+    frame_type = "describe_result" if result.result_kind == "describe" else "result"
     if result.ok:
         return {
-            "type": "result",
+            "type": frame_type,
             "id": call_id,
             "ok": True,
             "payload": result.value,
         }
     return {
-        "type": "result",
+        "type": frame_type,
         "id": call_id,
         "ok": False,
         "error": result.error or {"type": "Host", "message": "call failed"},

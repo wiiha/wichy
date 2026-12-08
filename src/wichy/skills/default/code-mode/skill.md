@@ -23,10 +23,12 @@ function, so top-level `await` works. Inside the script:
 
 - `tools.<name>(args)` -- call a tool whose name is a valid JS identifier.
 - `tools.call("name", args)` -- call any tool by name, including hyphenated names.
+- `tools.describe("name")` -- read a tool's metadata without executing it.
 - `text(value)` / `console.log(...)` -- append output. The awaited return
   value is appended last.
 
-Each tool call resolves to that tool's string result.
+Each tool call resolves to that tool's string result. Each description
+resolves to an **object**, not a string.
 
 ## Two Kinds Of Callable
 
@@ -35,12 +37,17 @@ discovered differently:
 
 | Kind | Names | How to list them |
 |---|---|---|
-| **Tools** | whatever opted into Code Mode, plus `call` | `Object.keys(tools)` |
+| **Tools** | whatever opted into Code Mode, plus the `call` and `describe` helpers | `Object.keys(tools)` |
 | **Harness functions** | `text`, `console.log` | always present; `typeof text === "function"` |
 
 `text` and `console.log` are **not** entries in `tools`. They are function
 arguments the harness passes to your script, so `Object.keys(tools)` will
-never show them. Treat them as always available. Verify if unsure:
+never show them. Treat them as always available.
+
+`call` and `describe` **are** keys of `tools`, but they are helper keys, not
+tool names. Do not list them as tools. A real tool independently named `call`,
+`describe`, or `text` still has its own alias and remains reachable by its
+original name. Verify the harness if unsure:
 
 ```javascript
 text("text=" + (typeof text) + " console.log=" + (typeof console.log));
@@ -69,8 +76,43 @@ Only tools that opted into Code Mode appear in the table. Do not guess names.
 text(JSON.stringify(Object.keys(tools)));
 ```
 
-`call` is always present as the generic dispatcher. If it is the only key,
-no other tools opted in -- use a direct tool call instead.
+`call` and `describe` are always present as helpers. If they are the only
+keys, no tool opted in -- use a direct tool call instead. Filter the helpers
+out before deciding the table is empty:
+
+```javascript
+const available = Object.keys(tools).filter((n) => n !== "call" && n !== "describe");
+text(JSON.stringify(available));
+```
+
+## Inspecting Tool Metadata
+
+When a task may benefit from an external capability, inspect the callable
+names first. When a tool's purpose or arguments are unclear, describe the
+relevant tool before writing the rest of the script. Discovery should be
+task-relevant; describing every tool before every task is not required. A
+suitable tool is preferable to an unnecessary manual workaround.
+
+```javascript
+const d = await tools.describe("read_file");
+text(JSON.stringify(d));
+```
+
+`tools.describe` reads metadata and does not execute the tool. It accepts a
+script alias or an original name and resolves to an object with:
+
+| Field | Meaning |
+|---|---|
+| `name` | The callable script alias. |
+| `original_name` | The canonical tool name. |
+| `description` | The effective description. |
+| `parameters` | The argument schema for the callable tool. |
+| `input_schema` | Optional original MCP schema, when available. |
+
+Descriptions are not executed tools: they use no call budget and appear in no
+call summary. An unknown or unselected name rejects with `UnknownTool` and the
+same `no tool named '<name>'` shape as `tools.call`; there is no available-tool
+list.
 
 ## Examples
 

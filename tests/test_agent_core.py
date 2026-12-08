@@ -9,6 +9,8 @@ from unittest.mock import ANY, Mock, patch, MagicMock
 from wichy.agent.core import AgentCore
 from wichy.constants import ROLE_TOOL
 from wichy.llm_backend import called_tool, function
+from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 
 
 class ConcreteAgent(AgentCore):
@@ -876,3 +878,74 @@ class TestHandleToolsBaseReasoning:
         # First append is the assistant entry (before tool execution)
         call_args = agent.context.append.call_args_list[0][0][0]
         assert "reasoning" not in call_args
+
+
+class _CoreParams(ParametersModel):
+    pass
+
+
+class _CoreProvider(BaseTool):
+    name = "core_provider"
+    description = "marked Code Mode provider"
+    parameters_model = _CoreParams
+    provides_codemode = True
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return True
+
+    def __init__(self, available: bool = True) -> None:
+        self.is_available = lambda: available
+
+    def execute(self, **kwargs) -> str:
+        return "provider"
+
+
+class _CoreOnly(BaseTool):
+    name = "core_only"
+    description = "script-preferred tool"
+    parameters_model = _CoreParams
+    codemode = CodeModeAccess.ONLY
+
+    def __init__(self) -> None:
+        self.called = False
+
+    def execute(self, **kwargs) -> str:
+        self.called = True
+        return "ran"
+
+
+def _core_call(name: str, call_id: str = "core-call-1"):
+    return called_tool(
+        id=call_id,
+        type="function",
+        function=function(name=name, arguments="{}"),
+    )
+
+
+def test_tool_call_direct_only_executes_without_provider():
+    tool = _CoreOnly()
+    result, multimodal = ConcreteAgent()._tool_call([tool], _core_call(tool.name))
+    assert tool.called is True
+    assert result["content"] == "ran"
+    assert multimodal is None
+
+
+def test_tool_call_direct_only_rejected_with_usable_provider():
+    tool = _CoreOnly()
+    result, multimodal = ConcreteAgent()._tool_call(
+        [tool, _CoreProvider()], _core_call(tool.name)
+    )
+    assert tool.called is False
+    assert 'There is no tool called "core_only"' in result["content"]
+    assert multimodal is None
+
+
+def test_tool_call_direct_only_executes_with_unavailable_provider():
+    tool = _CoreOnly()
+    result, multimodal = ConcreteAgent()._tool_call(
+        [tool, _CoreProvider(available=False)], _core_call(tool.name)
+    )
+    assert tool.called is True
+    assert result["content"] == "ran"
+    assert multimodal is None

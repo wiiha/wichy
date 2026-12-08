@@ -9,11 +9,13 @@ delegating execution to the MCP client.
 from __future__ import annotations
 
 import json
+from typing import Any, Optional
 
 from pydantic import Field, create_model
 
 from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.codemode.access import CodeModeAccess
+from wichy.tools.codemode.metadata import filter_schema
 from .client import MCPClient
 
 
@@ -36,7 +38,7 @@ class MCPToolProxy(BaseTool):
     description = "MCP tool"
     description_long = None
     enable_result_offload = False
-    codemode = CodeModeAccess.YES
+    codemode = CodeModeAccess.ONLY
 
     def __init__(
         self,
@@ -136,6 +138,15 @@ class MCPToolProxy(BaseTool):
         }
 
         return type_map.get(type_str, str)
+
+    def metadata_input_schema(self) -> Optional[dict[str, Any]]:
+        """Return a filtered deep copy of the discovery-time input schema.
+
+        Uses the schema captured at discovery (``self._input_schema``), never
+        the generated ``parameters_model``. No client or server access is
+        performed, so the source metadata remains unchanged.
+        """
+        return filter_schema(self._input_schema)
 
     def execute(self, **kwargs) -> str:
         """Execute the MCP tool. Returns result as string."""

@@ -8,11 +8,20 @@ Protocol (JSON lines, UTF-8, one object per line, ``type`` discriminates).
 
 child -> parent:
     {"type": "call", "id": str, "name": str, "args": str}   args is a JSON object string
+    {"type": "describe", "id": str, "name": str}
     {"type": "text", "value": str}
     {"type": "done", "ok": bool, "value": str?, "error": {"type": str, "message": str}?}
 
 parent -> child:
     {"type": "result", "id": str, "ok": bool, "payload": str?, "error": {...}?}
+    {"type": "describe_result", "id": str, "ok": bool, "payload": str?, "error": {...}?}
+
+Calls and descriptions share one monotonic ``cN`` id space and one JavaScript
+Promise pending map, but they use separate output queues. A call frame consumes
+one execution credit until its matching ``result`` settles; a description frame
+consumes no credit and its ``describe_result`` settlement never changes credits.
+A successful description ``payload`` is JSON metadata text that the child parses
+once into a JavaScript object. A successful call ``payload`` is a string.
 
 The bridge is binary and one frame is one JSON object followed by a newline; the
 newline counts against the same 10 MiB limit in both directions.
@@ -76,7 +85,11 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
 
   const maxCalls = maxConcurrentCalls > 0 ? maxConcurrentCalls : 4;
   let credits = maxCalls;
+  // Calls and descriptions share the pending map and id space but not a
+  // queue: a call holds an execution credit until settlement, while a
+  // description never consumes a credit.
   const queue = [];
+  const describeQueue = [];
 
   const errorName = (e) => {
     try { return (e && e.name) ? StringCtor(e.name) : "Error"; }
@@ -187,9 +200,20 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
   return {
     enqueue(id, name, args) {
       const promise = new PromiseCtor((res, rej) => {
-        invoke(mapSet,pending, id, { res: res, rej: rej, emitted: false });
+        invoke(mapSet,pending, id, {
+          res: res, rej: rej, kind: "call", emitted: false,
+        });
       });
       invoke(queuePush,queue, { id: id, name: name, args: args });
+      return promise;
+    },
+    enqueueDescribe(id, name) {
+      const promise = new PromiseCtor((res, rej) => {
+        invoke(mapSet,pending, id, {
+          res: res, rej: rej, kind: "describe", emitted: false,
+        });
+      });
+      invoke(queuePush,describeQueue, { id: id, name: name });
       return promise;
     },
     takeFrame() {
@@ -206,18 +230,34 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
       }
       return "";
     },
+    takeDescribeFrame() {
+      while (true) {
+        const item = invoke(queueShift,describeQueue);
+        if (item === undefined) return "";
+        const entry = invoke(mapGet,pending, item.id);
+        if (!entry) continue;
+        return '{"type":"describe","id":' + stringify(item.id) +
+          ',"name":' + stringify(item.name) + "}";
+      }
+    },
     resolve(id, payloadJson) {
       const entry = invoke(mapGet,pending, id);
-      if (!entry) return;
+      if (!entry || entry.kind !== "call") return;
       invoke(mapDelete,pending, id);
       if (entry.emitted) credits += 1;
+      entry.res(parse(payloadJson));
+    },
+    resolveDescribe(id, payloadJson) {
+      const entry = invoke(mapGet,pending, id);
+      if (!entry || entry.kind !== "describe") return;
+      invoke(mapDelete,pending, id);
       entry.res(parse(payloadJson));
     },
     reject(id, typeJson, messageJson) {
       const entry = invoke(mapGet,pending, id);
       if (!entry) return;
       invoke(mapDelete,pending, id);
-      if (entry.emitted) credits += 1;
+      if (entry.kind === "call" && entry.emitted) credits += 1;
       const name = parse(typeJson);
       const message = parse(messageJson);
       const err = name === "TypeError"
@@ -237,8 +277,9 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
     pendingIds() {
       let s = "";
       let first = true;
-      invoke(mapForEach,pending, (_entry, id) => {
-        s += (first ? "" : ",") + stringify(StringCtor(id));
+      invoke(mapForEach,pending, (entry, id) => {
+        s += (first ? "" : ",") + "[" + stringify(StringCtor(id)) +
+          "," + stringify(entry.kind) + "]";
         first = false;
       });
       return "[" + s + "]";
@@ -502,6 +543,25 @@ def _emit_call(api: dict[str, Any], name: Any, args: Any) -> Any:
     return api["enqueue"](call_id, safe_name, arg_str)
 
 
+def _emit_describe(api: dict[str, Any], name: Any) -> Any:
+    """Write one describe frame and return the matching pending Promise."""
+    describe_id = _next_id()
+    safe_name = str(name)
+    frame = {"type": "describe", "id": describe_id, "name": safe_name}
+    try:
+        data = _encode_frame(frame)
+    except (TypeError, ValueError) as exc:
+        return api["failed"](
+            "TypeError", _json_text(f"description name for {safe_name!r}: {exc}")
+        )
+    if len(data) > _MAX_BRIDGE_BYTES:
+        _emit_too_large(
+            f"describe frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True
+        )
+        raise AssertionError("unreachable")
+    return api["enqueueDescribe"](describe_id, safe_name)
+
+
 def _expose_tools(ctx: Any, table_names: list[str], api: dict[str, Any]) -> None:
     ctx.eval("globalThis.__TOOLS_RAW = Object.create(null);")
     for name in table_names:
@@ -528,8 +588,15 @@ def _expose_tools(ctx: Any, table_names: list[str], api: dict[str, Any]) -> None
     def generic_call(name: Any, args: Any = None) -> Any:
         return _emit_call(api, name, args)
 
+    def describe(name: Any) -> Any:
+        return _emit_describe(api, name)
+
     ctx.add_callable("__tool_generic", generic_call)
     ctx.eval('globalThis.__TOOLS_RAW["call"] = globalThis.__tool_generic;')
+    # Install the helper in the raw table before it is frozen, so a script
+    # cannot replace it and every tool entry stays fixed for the run.
+    ctx.add_callable("__tool_describe", describe)
+    ctx.eval('globalThis.__TOOLS_RAW["describe"] = globalThis.__tool_describe;')
     ctx.eval("Object.freeze(globalThis.__TOOLS_RAW);")
 
 
@@ -556,8 +623,11 @@ def _build_api(
     # and every controller handle are deleted below.
     for member in (
         "enqueue",
+        "enqueueDescribe",
         "takeFrame",
+        "takeDescribeFrame",
         "resolve",
+        "resolveDescribe",
         "reject",
         "failed",
         "pendingIds",
@@ -597,45 +667,73 @@ def _read_state(api: dict[str, Any]) -> dict[str, Any]:
     return state if isinstance(state, dict) else {"done": False}
 
 
-def _pending_ids(api: dict[str, Any]) -> list[str]:
+def _pending_ids(api: dict[str, Any]) -> dict[str, str]:
+    """Return the pending id-to-kind map reported by the child."""
     try:
         raw = api["pendingIds"]()
-        ids = json.loads(raw) if isinstance(raw, str) else []
+        pairs = json.loads(raw) if isinstance(raw, str) else []
     except Exception:
-        return []
-    return [x for x in ids if isinstance(x, str)] if isinstance(ids, list) else []
+        return {}
+    if not isinstance(pairs, list):
+        return {}
+    pending: dict[str, str] = {}
+    for pair in pairs:
+        if (
+            isinstance(pair, (list, tuple))
+            and len(pair) == 2
+            and isinstance(pair[0], str)
+            and isinstance(pair[1], str)
+        ):
+            pending[pair[0]] = pair[1]
+    return pending
+
+
+def _write_raw_frame(raw: str, label: str) -> None:
+    """Write one already-serialized child frame with the shared byte cap."""
+    try:
+        data = raw.encode("utf-8") + b"\n"
+    except UnicodeEncodeError:
+        data = raw.encode("utf-8", "replace") + b"\n"
+    if len(data) > _MAX_BRIDGE_BYTES:
+        _emit_too_large(f"{label} frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True)
+        raise AssertionError("unreachable")
+    try:
+        _write_bytes(data)
+    except (BrokenPipeError, OSError):
+        raise _Abort()
 
 
 def _emit_ready(api: dict[str, Any]) -> None:
-    """Write every call frame the private credit window currently allows."""
+    """Drain the call (credit-bounded) and describe (unbounded) queues.
+
+    Each ``api`` call pops at most one frame, so alternating between the two
+    queues keeps both live without either starving the other.
+    """
     while True:
-        try:
-            raw = api["takeFrame"]()
-        except Exception as exc:
-            _emit_error("bridge_error", str(exc), abort=True)
-            raise AssertionError("unreachable")
-        if not isinstance(raw, str) or not raw:
+        produced = False
+        for member, label in (("takeFrame", "call"), ("takeDescribeFrame", "describe")):
+            try:
+                raw = api[member]()
+            except Exception as exc:
+                _emit_error("bridge_error", str(exc), abort=True)
+                raise AssertionError("unreachable")
+            if isinstance(raw, str) and raw:
+                produced = True
+                _write_raw_frame(raw, label)
+        if not produced:
             return
-        try:
-            data = raw.encode("utf-8") + b"\n"
-        except UnicodeEncodeError:
-            data = raw.encode("utf-8", "replace") + b"\n"
-        if len(data) > _MAX_BRIDGE_BYTES:
-            _emit_too_large(
-                f"call frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True
-            )
-            raise AssertionError("unreachable")
-        try:
-            _write_bytes(data)
-        except (BrokenPipeError, OSError):
-            raise _Abort()
+
+
+_RESULT_KIND = {"result": "call", "describe_result": "describe"}
 
 
 def _read_matching_result(
-    reader: _FrameReader, pending: set[str]
-) -> tuple[str, bool, str, dict[str, str]]:
+    reader: _FrameReader, pending: dict[str, str]
+) -> tuple[str, str, bool, str, dict[str, str]]:
     """Read one result for a pending id, discarding unknown/duplicate ids.
 
+    ``pending`` maps each live id to its expected kind. A result frame is
+    accepted only when its type matches that kind; a mismatch is terminal.
     Malformed frames and invalid bridge shapes are terminal ``bridge_error``s.
     """
     while True:
@@ -664,16 +762,30 @@ def _read_matching_result(
         if not isinstance(frame, dict):
             _emit_error("bridge_error", "non-object result frame", abort=True)
             raise AssertionError("unreachable")
-        if frame.get("type") != "result":
-            _emit_error("bridge_error", "result frame missing result type", abort=True)
+        frame_kind = _RESULT_KIND.get(str(frame.get("type")))
+        if frame_kind is None:
+            _emit_error(
+                "bridge_error",
+                "result frame has an invalid or missing result type",
+                abort=True,
+            )
             raise AssertionError("unreachable")
         call_id = frame.get("id")
         if not isinstance(call_id, str):
             _emit_error("bridge_error", "result frame missing a string id", abort=True)
             raise AssertionError("unreachable")
         if call_id not in pending:
-            # Unknown or duplicate id: safely discard it.
+            # Unknown or duplicate id: safely discard it before kind checks.
             continue
+        expected_kind = pending[call_id]
+        if frame_kind != expected_kind:
+            _emit_error(
+                "bridge_error",
+                f"result kind mismatch for id {call_id}: got {frame_kind}, "
+                f"expected {expected_kind}",
+                abort=True,
+            )
+            raise AssertionError("unreachable")
         ok = frame.get("ok")
         if not isinstance(ok, bool):
             _emit_error("bridge_error", "result frame missing a boolean ok", abort=True)
@@ -685,13 +797,13 @@ def _read_matching_result(
                     "bridge_error", "result frame has a non-string payload", abort=True
                 )
                 raise AssertionError("unreachable")
-            return call_id, True, payload, {}
+            return call_id, frame_kind, True, payload, {}
         error = frame.get("error") or {}
         if not isinstance(error, dict):
             _emit_error("bridge_error", "result frame has an invalid error", abort=True)
             raise AssertionError("unreachable")
         rendered = {str(k): str(v) for k, v in error.items()}
-        return call_id, False, "", rendered
+        return call_id, frame_kind, False, "", rendered
 
 
 def _emit_done(state: dict[str, Any]) -> None:
@@ -798,17 +910,20 @@ def _run() -> int:
         if state.get("done"):
             _emit_done(state)
             return 0
-        ids = _pending_ids(api)
-        if not ids:
+        pending = _pending_ids(api)
+        if not pending:
             _emit_error("Error", "script suspended without a settled result")
             return 0
         try:
-            call_id, ok, payload, error = _read_matching_result(reader, set(ids))
+            call_id, kind, ok, payload, error = _read_matching_result(reader, pending)
         except _Abort:
             return 0
         try:
             if ok:
-                api["resolve"](call_id, _json_text(payload))
+                if kind == "describe":
+                    api["resolveDescribe"](call_id, payload)
+                else:
+                    api["resolve"](call_id, _json_text(payload))
             else:
                 api["reject"](
                     call_id,
