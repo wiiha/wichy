@@ -113,3 +113,53 @@ def test_settings_root_level_scalar_rejected(
         ValueError, match="top-level key 'max_turns' must be a namespace"
     ):
         Settings(wichy_home=home)
+
+
+def test_llm_backend_log_deep_merged_across_home_and_project(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(tmp_path)
+
+    (home / "settings.yaml").write_text(
+        "llm_backend:\n  log:\n    request: true\n    max_body_bytes: 111\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".wichy").mkdir()
+    (tmp_path / ".wichy/settings.yaml").write_text(
+        "llm_backend:\n  log:\n    response: true\n    max_body_bytes: 222\n",
+        encoding="utf-8",
+    )
+
+    from wichy.config.settings import Settings
+
+    s = Settings(wichy_home=home)
+    log = s.llm_backend.log
+    assert log["request"] is True  # survives from home
+    assert log["response"] is True  # added by project
+    assert log["max_body_bytes"] == 222  # project overrides same key
+
+
+def test_non_llm_backend_nested_namespace_stays_shallow(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(tmp_path)
+
+    (home / "settings.yaml").write_text(
+        "custom:\n  nested:\n    a: 1\n", encoding="utf-8"
+    )
+    (tmp_path / ".wichy").mkdir()
+    (tmp_path / ".wichy/settings.yaml").write_text(
+        "custom:\n  nested:\n    b: 2\n", encoding="utf-8"
+    )
+
+    from wichy.config.settings import Settings
+
+    s = Settings(wichy_home=home)
+    # Shallow merge: project's whole ``nested`` mapping wins, so ``a`` is gone.
+    assert s.custom.nested == {"b": 2}

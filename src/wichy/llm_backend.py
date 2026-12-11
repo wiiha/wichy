@@ -10,6 +10,9 @@ from wichy.config import settings
 from wichy.config.backend_resolver import resolve_config_backend
 from wichy.console import user_console
 from wichy.helpers.console import console
+from wichy.llm_backend_log_config import LogRun, create_log_run
+from wichy.llm_backend_log_writer import enqueue_exchange
+from wichy.llm_backend_logging import capture_error, capture_exchange
 
 # Global semaphore controlling concurrent call() invocations.
 # Lazily initialized; None means "unlimited".
@@ -380,11 +383,22 @@ def call(context, tool_defs=None, model_str=None, extra_args=None, **extra_kwarg
 
     Acquires the global semaphore (if configured) before delegating to _call_impl.
     """
+    # Create one logical logging run per call() and thread it through the
+    # semaphore and every retry. create_log_run never raises, but stay defensive.
+    try:
+        log_run = create_log_run(settings)
+    except Exception:
+        log_run = None
+
     sem = _get_backend_semaphore()
     if sem is None:
-        return _call_impl(context, tool_defs, model_str, extra_args, **extra_kwargs)
+        return _call_impl(
+            context, tool_defs, model_str, extra_args, _log_run=log_run, **extra_kwargs
+        )
     with sem:
-        return _call_impl(context, tool_defs, model_str, extra_args, **extra_kwargs)
+        return _call_impl(
+            context, tool_defs, model_str, extra_args, _log_run=log_run, **extra_kwargs
+        )
 
 
 def _call_impl(
@@ -393,6 +407,7 @@ def _call_impl(
     model_str=None,
     extra_args=None,
     retry_count: int = 0,
+    _log_run: Optional[LogRun] = None,
     **extra_kwargs,
 ):
     """
@@ -401,6 +416,7 @@ def _call_impl(
     extra_args: optional dict of parameters to forward to client.chat.completions.create
     extra_kwargs: alternative way to pass forwarded parameters as kwargs
     retry_count: explicit retry counter for rate limit handling
+    _log_run: optional logging run threaded through retries (private)
     """
     if model_str is None:
         raise ValueError("missing value for parameter model_str, cannot be None.")
@@ -468,6 +484,93 @@ def _call_impl(
     console.log(f"calling llm endpoint [backend={backend}, model={model}]")
     start_time = time.time()
 
+    def _capture_success(raw: Any, response_obj: Any) -> None:
+        """Best-effort capture+enqueue of a successful exchange.
+
+        Never raises and never affects inference.
+        """
+        try:
+            if _log_run is None:
+                return
+            capture = _log_run.capture
+            metadata: Dict[str, Any] = {}
+            response_model = getattr(response_obj, "model", None)
+            if response_model is not None:
+                metadata["response_model"] = response_model
+            record = capture_exchange(
+                raw,
+                call_id=_log_run.call_id,
+                model=model,
+                log_request=capture.request,
+                log_response=capture.response,
+                max_body_bytes=capture.max_body_bytes,
+                attempt=retry_count,
+                backend=backend,
+                duration_ms=(time.time() - start_time) * 1000,
+                metadata=metadata or None,
+            )
+            if record is not None:
+                enqueue_exchange(record, writer_settings=_log_run.writer)
+        except Exception:
+            return
+
+    def _capture_failure(
+        exc: Exception,
+        request_obj: Any = None,
+        response_obj: Any = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        classified_as: Optional[str] = None,
+    ) -> None:
+        """Best-effort capture+enqueue of a failed attempt.
+
+        Never raises and never affects inference. Exception messages are
+        deliberately not recorded.
+        """
+        try:
+            if _log_run is None:
+                return
+            capture = _log_run.capture
+            if request_obj is None:
+                request_obj = getattr(exc, "request", None)
+            if response_obj is None:
+                response_obj = getattr(exc, "response", None)
+            if request_obj is None and raw is not None:
+                try:
+                    request_obj = raw.http_request
+                except Exception:
+                    request_obj = None
+            if response_obj is None and raw is not None:
+                try:
+                    response_obj = raw.http_response
+                except Exception:
+                    response_obj = None
+            merged_metadata: Dict[str, Any] = {
+                "outcome": "error",
+                "error_type": type(exc).__name__,
+            }
+            if metadata:
+                merged_metadata.update(metadata)
+            if classified_as is not None:
+                merged_metadata["classified_as"] = classified_as
+            record = capture_error(
+                exc,
+                call_id=_log_run.call_id,
+                model=model,
+                log_request=capture.request,
+                log_response=capture.response,
+                request=request_obj,
+                response=response_obj,
+                max_body_bytes=capture.max_body_bytes,
+                attempt=retry_count,
+                backend=backend,
+                duration_ms=(time.time() - start_time) * 1000,
+                metadata=merged_metadata,
+            )
+            if record is not None:
+                enqueue_exchange(record, writer_settings=_log_run.writer)
+        except Exception:
+            return
+
     def _retry_with_backoff(
         backoff_base: int,
         exc_instance: Exception,
@@ -496,17 +599,30 @@ def _call_impl(
             model_str=model_str,
             extra_args=extra_args,
             retry_count=retry_count + 1,
+            _log_run=_log_run,
             **extra_kwargs,
         )
 
+    raw: Any = None
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=context,
-            tools=tool_defs,
-            **forwarded,
-            extra_body={**backend_specific_headers},
-        )
+        if _log_run is None:
+            response = client.chat.completions.create(
+                model=model,
+                messages=context,
+                tools=tool_defs,
+                **forwarded,
+                extra_body={**backend_specific_headers},
+            )
+            raw = None
+        else:
+            raw = client.chat.completions.with_raw_response.create(
+                model=model,
+                messages=context,
+                tools=tool_defs,
+                **forwarded,
+                extra_body={**backend_specific_headers},
+            )
+            response = raw.parse()
     except BadRequestError as e:
         context_len_error = False
         if e.type == "exceed_context_size_error":
@@ -517,11 +633,13 @@ def _call_impl(
 
         # Check for multimodal not supported error
         if error_indicates_multimodal_not_supported(e):
+            _capture_failure(e, classified_as="LLMBackendMultimodalNotSupported")
             raise LLMBackendMultimodalNotSupported(
                 message=f"Model does not support multimodal content: {e.message or str(e)}"
             )
 
         if not context_len_error:
+            _capture_failure(e, classified_as="BadRequestError")
             raise e
 
         b = e.body
@@ -532,6 +650,7 @@ def _call_impl(
             allowed_max = b.get("n_ctx")
             current_count = b.get("n_prompt_tokens")
 
+        _capture_failure(e, classified_as="LLMBackendContextLimitReached")
         raise LLMBackendContextLimitReached(
             allowed_max=allowed_max, current_count=current_count, message=e.message
         )
@@ -539,10 +658,12 @@ def _call_impl(
     except Exception as e:
         # Check for multimodal errors in other exception types
         if error_indicates_multimodal_not_supported(e):
+            _capture_failure(e, classified_as="LLMBackendMultimodalNotSupported")
             raise LLMBackendMultimodalNotSupported(
                 message=f"Model does not support multimodal content: {str(e)}"
             )
         if message_indicates_rate_limit(e):
+            _capture_failure(e, classified_as="LLMBackendRateLimitExceeded")
             return _retry_with_backoff(
                 backoff_base=3,
                 exc_instance=LLMBackendRateLimitExceeded(retry_count=retry_count),
@@ -550,6 +671,7 @@ def _call_impl(
                 user_msg="Rate limited",
             )
         if message_indicates_server_overloaded(e):
+            _capture_failure(e, classified_as="LLMBackendServerOverloaded")
             return _retry_with_backoff(
                 backoff_base=5,
                 exc_instance=LLMBackendServerOverloaded(retry_count=retry_count),
@@ -557,6 +679,7 @@ def _call_impl(
                 user_msg="Server overloaded",
             )
         if message_indicates_timeout_error(e):
+            _capture_failure(e, classified_as="LLMBackendServerOverloaded")
             return _retry_with_backoff(
                 backoff_base=5,
                 exc_instance=LLMBackendServerOverloaded(retry_count=retry_count),
@@ -564,6 +687,7 @@ def _call_impl(
                 user_msg="Request timed out",
             )
         # something else is not right
+        _capture_failure(e, classified_as="LLMBackendUnhandledException")
         raise LLMBackendUnhandledException(
             message=f"LLM Backend error: {getattr(e, 'message', None) or str(e)}"
         )
@@ -576,11 +700,17 @@ def _call_impl(
         # Nope, no elements, likely due to choices missing from response,
         # but we handle that as missing either way. Lets do retries for this
         # now, similar to when server indicates overload.
+        empty_choices_exc = LLMBackendUnhandledException(
+            message=f"LLM Backend error: {getattr(response, 'error', None) or str('API did not return choices')}: attempts made {retry_count+1}"
+        )
+        _capture_failure(
+            empty_choices_exc,
+            metadata={"reason": "empty_choices"},
+            classified_as="LLMBackendUnhandledException",
+        )
         return _retry_with_backoff(
             backoff_base=5,
-            exc_instance=LLMBackendUnhandledException(
-                message=f"LLM Backend error: {getattr(response, 'error', None) or str('API did not return choices')}: attempts made {retry_count+1}"
-            ),
+            exc_instance=empty_choices_exc,
             log_prefix="server returned no choices array",
             user_msg="Server returned no choices array",
         )
@@ -611,6 +741,8 @@ def _call_impl(
         f"[dim] finish={m.finish_reason}, elapsed={elapsed_time:.2f}s, total_tokens={total_tokens_str}[/dim]"
     )
     console.log(log_msg)  # raw output
+
+    _capture_success(raw, response)
 
     return LLMResponse(message=m, usage=usage_data)
 

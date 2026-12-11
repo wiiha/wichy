@@ -82,6 +82,35 @@ def _load_yaml_file(path: Path) -> dict[str, Any]:
     return raw
 
 
+_DEEP_MERGE_NAMESPACE = "llm_backend"
+_DEEP_MERGE_KEY = "log"
+
+
+def _merge_namespace(
+    namespace: str,
+    home: dict[str, Any],
+    project: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge one namespace's home and project dicts.
+
+    Most namespaces merge shallowly, one key at a time (project wins). The
+    ``llm_backend`` namespace additionally deep-merges its ``log`` mapping so a
+    home ``request`` and a project ``response`` both survive. Every other key
+    still uses the shallow project-wins rule.
+    """
+
+    home_ns = home.get(namespace, {})
+    project_ns = project.get(namespace, {})
+    merged_ns = {**home_ns, **project_ns}
+
+    if namespace == _DEEP_MERGE_NAMESPACE:
+        home_log = home_ns.get(_DEEP_MERGE_KEY)
+        project_log = project_ns.get(_DEEP_MERGE_KEY)
+        if isinstance(home_log, dict) and isinstance(project_log, dict):
+            merged_ns[_DEEP_MERGE_KEY] = {**home_log, **project_log}
+    return merged_ns
+
+
 def load_yaml_settings_raw(
     home_path: Path,
     project_path: Path,
@@ -89,15 +118,18 @@ def load_yaml_settings_raw(
     """Load and merge YAML settings as raw dicts.
 
     ``project_path`` values override ``home_path`` values at the namespace key
-    level. Raises before returning anything on invalid input, so callers may
-    treat a returned dict as complete.
+    level. The ``llm_backend.log`` mapping is deep-merged key-by-key so that a
+    home value for one log key and a project value for another both survive
+    (project wins on conflicts). All other namespaces keep the shallow
+    namespace-key merge. Raises before returning anything on invalid input, so
+    callers may treat a returned dict as complete.
     """
     home = _load_yaml_file(home_path)
     project = _load_yaml_file(project_path)
 
     merged: dict[str, Any] = {}
     for namespace in {*home, *project}:
-        merged[namespace] = {**home.get(namespace, {}), **project.get(namespace, {})}
+        merged[namespace] = _merge_namespace(namespace, home, project)
     return merged
 
 
