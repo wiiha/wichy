@@ -18,6 +18,7 @@ from wichy.llm_backend import (
     LLMBackendContextLimitReached,
     LLMBackendUnhandledException,
     LLMResponse,
+    MAX_RETRIES,
     call,
 )
 from wichy.llm_backend_log_config import LogRun
@@ -109,9 +110,9 @@ def _make_log_run(
 def _configure_backend(mock_settings: MagicMock, mock_openai: MagicMock) -> MagicMock:
     mock_settings.ollama_base_url = OLLAMA_URL
     mock_settings.max_backend_connections = None
-    mock_client = MagicMock()
-    mock_openai.return_value = mock_client
-    return mock_client
+    client = MagicMock()
+    mock_openai.return_value = client
+    return client
 
 
 @patch("wichy.llm_backend.enqueue_exchange")
@@ -281,9 +282,15 @@ def test_error_capture_request_and_response_independent(
     record = mock_enqueue.call_args.args[0]
     assert record["outcome"] == "error"
     # Only the part present on the exception is captured; the missing part is
-    # reported rather than invented.
+    # reported rather than invented. Request problems precede response ones.
     assert ("request" in record) is with_request
     assert ("response" in record) is with_response
+    expected_errors = []
+    if not with_request:
+        expected_errors.append({"part": "request", "error": "missing"})
+    if not with_response:
+        expected_errors.append({"part": "response", "error": "missing"})
+    assert record["errors"] == expected_errors
     assert record["capture_ok"] is False
 
 
@@ -366,7 +373,10 @@ def test_empty_choices_then_success_retry(
     empty_completion = _mock_completion(content="", choices=[])
     empty_raw = _FakeRaw(empty_completion)
     good_raw = _FakeRaw(_mock_completion(content="recovered"))
-    client.chat.completions.with_raw_response.create.side_effect = [empty_raw, good_raw]
+    client.chat.completions.with_raw_response.create.side_effect = [
+        empty_raw,
+        good_raw,
+    ]
 
     mock_create_log_run.return_value = _make_log_run(
         request=True, response=True, call_id="empty-corr"
@@ -378,6 +388,7 @@ def test_empty_choices_then_success_retry(
     assert result.message.content == "recovered"
     assert mock_sleep.call_count == 1
     assert mock_enqueue.call_count == 2
+    assert client.chat.completions.with_raw_response.create.call_count == 2
 
     first = mock_enqueue.call_args_list[0].args[0]
     second = mock_enqueue.call_args_list[1].args[0]
@@ -387,6 +398,10 @@ def test_empty_choices_then_success_retry(
     assert [first["attempt"], second["attempt"]] == [0, 1]
     assert [first["outcome"], second["outcome"]] == ["error", "ok"]
     assert first["metadata"]["reason"] == "empty_choices"
+    assert first["metadata"]["classified_as"] == "LLMBackendUnhandledException"
+    assert first["metadata"]["error_type"] == "LLMBackendUnhandledException"
+    assert first["error"]["type"] == "LLMBackendUnhandledException"
+    assert "message" not in first["error"]
     assert "response" in first
     # The empty attempt must never produce a success record.
     assert all(
@@ -394,6 +409,59 @@ def test_empty_choices_then_success_retry(
         for rec in mock_enqueue.call_args_list
         if rec.args[0].get("attempt") == 0
     )
+
+
+@patch("wichy.llm_backend.time.sleep")
+@patch("wichy.llm_backend.enqueue_exchange")
+@patch("wichy.llm_backend.create_log_run")
+@patch("wichy.llm_backend.OpenAI")
+@patch("wichy.llm_backend.settings")
+def test_empty_choices_exhaustion_raises_exact_message(
+    mock_settings: MagicMock,
+    mock_openai: MagicMock,
+    mock_create_log_run: MagicMock,
+    mock_enqueue: MagicMock,
+    mock_sleep: MagicMock,
+) -> None:
+    client = _configure_backend(mock_settings, mock_openai)
+
+    # Fresh raw object per attempt: each is an independent empty completion.
+    client.chat.completions.with_raw_response.create.side_effect = (
+        lambda *args, **kwargs: _FakeRaw(_mock_completion(content="", choices=[]))
+    )
+
+    mock_create_log_run.return_value = _make_log_run(
+        request=True, response=True, call_id="empty-exhausted"
+    )
+
+    with pytest.raises(LLMBackendUnhandledException) as exc_info:
+        call([{"role": "user", "content": "hi"}], model_str="ollama/llama2")
+
+    expected_message = (
+        "LLM Backend error: API did not return choices: "
+        f"attempts made {MAX_RETRIES + 1}"
+    )
+    assert str(exc_info.value) == expected_message
+    assert exc_info.value.message == expected_message
+
+    assert (
+        client.chat.completions.with_raw_response.create.call_count == MAX_RETRIES + 1
+    )
+    assert mock_enqueue.call_count == MAX_RETRIES + 1
+    assert mock_sleep.call_count == MAX_RETRIES
+
+    records = [rec.args[0] for rec in mock_enqueue.call_args_list]
+    assert [rec["attempt"] for rec in records] == list(range(MAX_RETRIES + 1))
+    assert all(rec["outcome"] == "error" for rec in records)
+    assert all(rec["outcome"] != "ok" for rec in records)
+
+    first = records[0]
+    assert first["metadata"]["reason"] == "empty_choices"
+    assert first["metadata"]["classified_as"] == "LLMBackendUnhandledException"
+    assert first["metadata"]["error_type"] == "LLMBackendUnhandledException"
+    assert first["error"]["type"] == "LLMBackendUnhandledException"
+    # The logger records only the type, never the message.
+    assert "message" not in first["error"]
 
 
 @patch("wichy.llm_backend.time.sleep")
@@ -438,14 +506,3 @@ def test_retry_correlation_shares_call_id(
     assert first["outcome"] == "error"
     assert second["outcome"] == "ok"
     assert first["metadata"]["classified_as"] == "LLMBackendRateLimitExceeded"
-
-
-def test_helpers_are_imported_into_backend_module() -> None:
-    """Guard against accidental removal of the wiring imports."""
-    import wichy.llm_backend as backend
-
-    assert callable(backend.create_log_run)
-    assert callable(backend.capture_exchange)
-    assert callable(backend.capture_error)
-    assert callable(backend.enqueue_exchange)
-    assert backend.LogRun is LogRun

@@ -2,10 +2,14 @@
 Test cases for llm_backend module functions.
 """
 
+import json
 import threading
 import time
-import pytest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
+
 from wichy.llm_backend import (
     parse_generic_backend,
     LLMResponse,
@@ -17,7 +21,45 @@ from wichy.llm_backend import (
     LLMBackendRateLimitExceeded,
     LLMBackendServerOverloaded,
     message_indicates_timeout_error,
+    CompletionRequest,
+    OpenAITransport,
+    select_transport,
+    MAX_RETRIES,
 )
+from wichy.llm_backend_log_config import LogRun
+from wichy.llm_backend_log_writer import WriterSettings
+from wichy.llm_backend_logging import LogCaptureSettings
+
+
+def _make_completion_response(content: str = "ok") -> MagicMock:
+    """Build a mock SDK completion response with one choice and usage."""
+    response = MagicMock()
+    message = MagicMock()
+    message.content = content
+    message.role = "assistant"
+    message.tool_calls = None
+    message.model_extra = {}
+    choice = MagicMock()
+    choice.message = message
+    choice.finish_reason = "stop"
+    usage = MagicMock()
+    usage.prompt_tokens = 5
+    usage.completion_tokens = 5
+    usage.total_tokens = 10
+    response.choices = [choice]
+    response.model = "test-model"
+    response.usage = usage
+    return response
+
+
+def _make_empty_choices_response() -> MagicMock:
+    """Build a mock SDK response with no choices so retry logic engages."""
+    response = MagicMock()
+    response.choices = []
+    response.model = "test-model"
+    response.usage = None
+    response.error = None
+    return response
 
 
 class TestParseGenericBackend:
@@ -446,6 +488,39 @@ class TestCallFunction:
         assert result.usage["completion_tokens"] == 0
         assert result.usage["total_tokens"] == 30
 
+    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.enqueue_exchange")
+    @patch("wichy.llm_backend.select_transport")
+    @patch("wichy.llm_backend.create_log_run")
+    @patch("wichy.llm_backend.settings")
+    def test_call_none_model_str_raises_before_select_transport(
+        self,
+        mock_settings,
+        mock_create_log_run,
+        mock_select_transport,
+        mock_enqueue_exchange,
+        mock_openai,
+    ):
+        """A None model_str is rejected before any transport is selected.
+
+        call() still creates one logical log run for the call, then fails the
+        model_str validation without selecting a transport, so no exchange is
+        enqueued and no client is ever constructed.
+        """
+        mock_settings.max_backend_connections = None
+
+        with pytest.raises(ValueError) as exc_info:
+            call([{"role": "user", "content": "hi"}], model_str=None)
+
+        assert (
+            str(exc_info.value)
+            == "missing value for parameter model_str, cannot be None."
+        )
+        mock_create_log_run.assert_called_once_with(mock_settings)
+        mock_select_transport.assert_not_called()
+        mock_enqueue_exchange.assert_not_called()
+        mock_openai.assert_not_called()
+
 
 class TestMaxBackendConnections:
     """Tests for the max_backend_connections semaphore."""
@@ -594,242 +669,275 @@ class TestRetryLogic:
 
         return _make
 
+    def _fake_transport(self, side_effect=None):
+        """Build a local fake transport for the retry seam.
+
+        ``select_transport`` is patched to return this, so retries can only
+        succeed by reusing the same instance rather than reselecting.
+        """
+        transport = MagicMock()
+        transport.backend = "ollama"
+        transport.model = "test-model"
+        transport.extra_body = {}
+        transport.create = MagicMock()
+        if side_effect is not None:
+            transport.create.side_effect = side_effect
+        transport.create_raw = MagicMock()
+        return transport
+
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_rate_limit_retries_then_succeeds(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Rate-limit error on first two calls, success on third."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         rate_limit_error = Exception(
             "Error code: 429 - temporarily rate-limited upstream"
         )
-        mock_client.chat.completions.create.side_effect = [
-            rate_limit_error,
-            rate_limit_error,
-            self._mock_response("success"),
-        ]
+        transport = self._fake_transport(
+            [
+                rate_limit_error,
+                rate_limit_error,
+                self._mock_response("success"),
+            ]
+        )
+        mock_select_transport.return_value = transport
 
         result = call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert result.message.content == "success"
-        assert mock_client.chat.completions.create.call_count == 3
+        assert transport.create.call_count == 3
         assert mock_sleep.call_count == 2
+        mock_select_transport.assert_called_once_with("ollama/test", mock_settings)
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
-    def test_rate_limit_exhausts_retries(self, mock_settings, mock_openai, mock_sleep):
+    def test_rate_limit_exhausts_retries(
+        self, mock_settings, mock_select_transport, mock_sleep
+    ):
         """Rate-limit on every call exhausts retries and raises LLMBackendRateLimitExceeded."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         rate_limit_error = Exception(
             "Error code: 429 - temporarily rate-limited upstream"
         )
-        mock_client.chat.completions.create.side_effect = rate_limit_error
+        transport = self._fake_transport(rate_limit_error)
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendRateLimitExceeded) as exc_info:
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert exc_info.value.retry_count == 3
         # MAX_RETRIES + 1 initial = 4 total calls
-        assert mock_client.chat.completions.create.call_count == 4
+        assert transport.create.call_count == 4
         assert mock_sleep.call_count == 3
+        assert mock_select_transport.call_count == 1
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_server_overloaded_retries_then_succeeds(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Server-overloaded error on first call, success on second."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         overloaded_error = Exception("503 - server overloaded")
-        mock_client.chat.completions.create.side_effect = [
-            overloaded_error,
-            self._mock_response("recovered"),
-        ]
+        transport = self._fake_transport(
+            [
+                overloaded_error,
+                self._mock_response("recovered"),
+            ]
+        )
+        mock_select_transport.return_value = transport
 
         result = call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert result.message.content == "recovered"
-        assert mock_client.chat.completions.create.call_count == 2
+        assert transport.create.call_count == 2
         assert mock_sleep.call_count == 1
+        mock_select_transport.assert_called_once_with("ollama/test", mock_settings)
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_server_overloaded_exhausts_retries(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Server-overloaded on every call exhausts retries and raises LLMBackendServerOverloaded."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         overloaded_error = Exception("503 - server overloaded")
-        mock_client.chat.completions.create.side_effect = overloaded_error
+        transport = self._fake_transport(overloaded_error)
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendServerOverloaded) as exc_info:
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert exc_info.value.retry_count == 3
-        assert mock_client.chat.completions.create.call_count == 4
+        assert transport.create.call_count == 4
         assert mock_sleep.call_count == 3
+        assert mock_select_transport.call_count == 1
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_empty_choices_retries_then_succeeds(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Empty choices on first call, success on second."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
-        mock_client.chat.completions.create.side_effect = [
-            self._empty_choices_response()(),
-            self._mock_response("got choices"),
-        ]
+        transport = self._fake_transport(
+            [
+                self._empty_choices_response()(),
+                self._mock_response("got choices"),
+            ]
+        )
+        mock_select_transport.return_value = transport
 
         result = call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert result.message.content == "got choices"
-        assert mock_client.chat.completions.create.call_count == 2
+        assert transport.create.call_count == 2
         assert mock_sleep.call_count == 1
+        mock_select_transport.assert_called_once_with("ollama/test", mock_settings)
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_empty_choices_exhausts_retries(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Empty choices on every call exhausts retries and raises LLMBackendUnhandledException."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
-        mock_client.chat.completions.create.side_effect = self._empty_choices_response()
+        transport = self._fake_transport(self._empty_choices_response())
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendUnhandledException):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
-        assert mock_client.chat.completions.create.call_count == 4
+        assert transport.create.call_count == 4
         assert mock_sleep.call_count == 3
+        assert mock_select_transport.call_count == 1
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
-    def test_rate_limit_backoff_values(self, mock_settings, mock_openai, mock_sleep):
+    def test_rate_limit_backoff_values(
+        self, mock_settings, mock_select_transport, mock_sleep
+    ):
         """Rate-limit backoff uses base 3: 3, 6, 12 seconds."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         rate_limit_error = Exception(
             "Error code: 429 - temporarily rate-limited upstream"
         )
-        mock_client.chat.completions.create.side_effect = rate_limit_error
+        transport = self._fake_transport(rate_limit_error)
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendRateLimitExceeded):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
 
+        assert transport.create.call_count == 4
+        assert mock_select_transport.call_count == 1
         sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
         assert sleep_args == [3, 6, 12]
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_server_overloaded_backoff_values(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Server-overloaded backoff uses base 5: 5, 10, 20 seconds."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         overloaded_error = Exception("503 - server overloaded")
-        mock_client.chat.completions.create.side_effect = overloaded_error
+        transport = self._fake_transport(overloaded_error)
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendServerOverloaded):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
 
+        assert transport.create.call_count == 4
+        assert mock_select_transport.call_count == 1
         sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
         assert sleep_args == [5, 10, 20]
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
-    def test_empty_choices_backoff_values(self, mock_settings, mock_openai, mock_sleep):
+    def test_empty_choices_backoff_values(
+        self, mock_settings, mock_select_transport, mock_sleep
+    ):
         """Empty-choices backoff uses base 5: 5, 10, 20 seconds."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
-        mock_client.chat.completions.create.side_effect = self._empty_choices_response()
+        transport = self._fake_transport(self._empty_choices_response())
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendUnhandledException):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
 
+        assert transport.create.call_count == 4
+        assert mock_select_transport.call_count == 1
         sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
         assert sleep_args == [5, 10, 20]
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_non_retryable_error_does_not_retry(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """A generic non-retryable error raises immediately without sleeping."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
-        mock_client.chat.completions.create.side_effect = RuntimeError(
-            "unexpected boom"
-        )
+        transport = self._fake_transport(RuntimeError("unexpected boom"))
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendUnhandledException):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
-        assert mock_client.chat.completions.create.call_count == 1
+        assert transport.create.call_count == 1
         assert mock_sleep.call_count == 0
+        mock_select_transport.assert_called_once_with("ollama/test", mock_settings)
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
-    def test_mixed_retry_then_unhandled(self, mock_settings, mock_openai, mock_sleep):
+    def test_mixed_retry_then_unhandled(
+        self, mock_settings, mock_select_transport, mock_sleep
+    ):
         """Rate-limit on first call, then a non-retryable error on retry."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         rate_limit_error = Exception(
             "Error code: 429 - temporarily rate-limited upstream"
         )
-        mock_client.chat.completions.create.side_effect = [
-            rate_limit_error,
-            RuntimeError("different error"),
-        ]
+        transport = self._fake_transport(
+            [
+                rate_limit_error,
+                RuntimeError("different error"),
+            ]
+        )
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendUnhandledException):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
-        assert mock_client.chat.completions.create.call_count == 2
+        assert transport.create.call_count == 2
         assert mock_sleep.call_count == 1
+        mock_select_transport.assert_called_once_with("ollama/test", mock_settings)
 
     @pytest.mark.parametrize(
         "error_msg",
@@ -860,62 +968,599 @@ class TestRetryLogic:
         assert message_indicates_timeout_error(Exception(error_msg)) is False
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
     def test_timeout_retries_then_succeeds(
-        self, mock_settings, mock_openai, mock_sleep
+        self, mock_settings, mock_select_transport, mock_sleep
     ):
         """Timeout error on first call, success on second."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         timeout_error = Exception("Error code: 504 - Gateway Timeout")
-        mock_client.chat.completions.create.side_effect = [
-            timeout_error,
-            self._mock_response("recovered"),
-        ]
+        transport = self._fake_transport(
+            [
+                timeout_error,
+                self._mock_response("recovered"),
+            ]
+        )
+        mock_select_transport.return_value = transport
 
         result = call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert result.message.content == "recovered"
-        assert mock_client.chat.completions.create.call_count == 2
+        assert transport.create.call_count == 2
         assert mock_sleep.call_count == 1
+        mock_select_transport.assert_called_once_with("ollama/test", mock_settings)
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
-    def test_timeout_exhausts_retries(self, mock_settings, mock_openai, mock_sleep):
+    def test_timeout_exhausts_retries(
+        self, mock_settings, mock_select_transport, mock_sleep
+    ):
         """Timeout on every call exhausts retries and raises LLMBackendServerOverloaded."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         timeout_error = Exception("Request timed out")
-        mock_client.chat.completions.create.side_effect = timeout_error
+        transport = self._fake_transport(timeout_error)
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendServerOverloaded) as exc_info:
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
         assert exc_info.value.retry_count == 3
-        assert mock_client.chat.completions.create.call_count == 4
+        assert transport.create.call_count == 4
         assert mock_sleep.call_count == 3
+        assert mock_select_transport.call_count == 1
 
     @patch("wichy.llm_backend.time.sleep")
-    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.select_transport")
     @patch("wichy.llm_backend.settings")
-    def test_timeout_backoff_values(self, mock_settings, mock_openai, mock_sleep):
+    def test_timeout_backoff_values(
+        self, mock_settings, mock_select_transport, mock_sleep
+    ):
         """Timeout backoff uses base 5: 5, 10, 20 seconds (same as server-overloaded)."""
         mock_settings.ollama_base_url = "http://localhost:11434/v1"
         mock_settings.max_backend_connections = None
-        mock_client = MagicMock()
-        mock_openai.return_value = mock_client
 
         timeout_error = Exception("Error code: 408 - Request Timeout")
-        mock_client.chat.completions.create.side_effect = timeout_error
+        transport = self._fake_transport(timeout_error)
+        mock_select_transport.return_value = transport
 
         with pytest.raises(LLMBackendServerOverloaded):
             call([{"role": "user", "content": "hi"}], model_str="ollama/test")
 
+        assert transport.create.call_count == 4
+        assert mock_select_transport.call_count == 1
         sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
         assert sleep_args == [5, 10, 20]
+
+
+class TestSelectTransportProviders:
+    """Provider selection through the real select_transport function."""
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_ollama_selection_builds_client_and_transport(self, mock_openai):
+        """Ollama uses the configured base URL with the literal 'ollama' key."""
+        settings_obj = SimpleNamespace(ollama_base_url="http://localhost:11434/v1")
+
+        transport = select_transport("ollama/llama-3.2", settings_obj)
+
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:11434/v1",
+            api_key="ollama",
+        )
+        assert isinstance(transport, OpenAITransport)
+        assert transport.client is mock_openai.return_value
+        assert transport.backend == "ollama"
+        assert transport.model == "llama-3.2"
+        assert transport.extra_body == {}
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_llama_cpp_selection_uses_fixed_model(self, mock_openai):
+        """llama_cpp ignores the model suffix and uses the fixed server model."""
+        settings_obj = SimpleNamespace(llama_cpp_base_url="http://localhost:8080")
+
+        transport = select_transport("llama_cpp/ignored-model", settings_obj)
+
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:8080",
+            api_key="sk-local",
+        )
+        assert transport.backend == "llama_cpp"
+        assert transport.model == "model-set-by-llama-server"
+        assert transport.extra_body == {}
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_open_router_selection_sets_provider_extra_body(self, mock_openai):
+        """OpenRouter forwards the price-sorted router body and the API key."""
+        settings_obj = SimpleNamespace(
+            openrouter_base_url="https://openrouter.ai/api/v1",
+            openrouter_api_key="sk-or-test",
+        )
+
+        transport = select_transport("open_router/meta/llama", settings_obj)
+
+        mock_openai.assert_called_once_with(
+            base_url="https://openrouter.ai/api/v1",
+            api_key="sk-or-test",
+        )
+        assert transport.backend == "open_router"
+        assert transport.model == "meta/llama"
+        assert transport.extra_body == {
+            "provider": {"allow_fallbacks": True, "sort": "price"}
+        }
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_open_router_missing_key_raises_exact_value_error(self, mock_openai):
+        """A missing OpenRouter key fails before any client is constructed."""
+        settings_obj = SimpleNamespace(
+            openrouter_base_url="https://openrouter.ai/api/v1",
+            openrouter_api_key=None,
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            select_transport("open_router/meta/llama", settings_obj)
+
+        assert (
+            str(exc_info.value) == "using backend open_router requires env variable "
+            "OPEN_ROUTER_API_KEY, it is missing."
+        )
+        mock_openai.assert_not_called()
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_generic_selection_parses_url_and_uses_openai_key(self, mock_openai):
+        """generic/<host>##<model> builds the URL and honours openai_api_key."""
+        settings_obj = SimpleNamespace(openai_api_key="sk-generic-test")
+
+        transport = select_transport("generic/localhost:8080##llama-3", settings_obj)
+
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:8080/v1",
+            api_key="sk-generic-test",
+        )
+        assert transport.backend == "generic"
+        assert transport.model == "llama-3"
+        assert transport.extra_body == {}
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_generic_selection_falls_back_to_sk_generic(self, mock_openai):
+        """Without openai_api_key the generic backend uses 'sk-generic'."""
+        settings_obj = SimpleNamespace(openai_api_key=None)
+
+        transport = select_transport("generic/api.example.com##gpt-4", settings_obj)
+
+        mock_openai.assert_called_once_with(
+            base_url="https://api.example.com/v1",
+            api_key="sk-generic",
+        )
+        assert transport.backend == "generic"
+        assert transport.model == "gpt-4"
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_config_selection_without_extra_body(self, mock_openai, tmp_path):
+        """A real config file without extra_body resolves to an empty body."""
+        config_file = tmp_path / "plain.json"
+        config_file.write_text(
+            json.dumps(
+                {
+                    "base_url": "http://localhost:9000/v1",
+                    "model": "config-model",
+                    "api_key": "sk-config",
+                }
+            )
+        )
+
+        transport = select_transport(f"config/{config_file}", SimpleNamespace())
+
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:9000/v1",
+            api_key="sk-config",
+        )
+        assert transport.backend == "config"
+        assert transport.model == "config-model"
+        assert transport.extra_body == {}
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_config_selection_with_truthy_extra_body(self, mock_openai, tmp_path):
+        """A real config file's extra_body mapping is forwarded unchanged."""
+        config_file = tmp_path / "with-extra.json"
+        config_file.write_text(
+            json.dumps(
+                {
+                    "base_url": "http://localhost:9100/v1",
+                    "model": "config-extra-model",
+                    "api_key": "sk-config-extra",
+                    "extra_body": {"provider": {"allow_fallbacks": True}},
+                }
+            )
+        )
+
+        transport = select_transport(f"config/{config_file}", SimpleNamespace())
+
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:9100/v1",
+            api_key="sk-config-extra",
+        )
+        assert transport.backend == "config"
+        assert transport.model == "config-extra-model"
+        assert transport.extra_body == {"provider": {"allow_fallbacks": True}}
+
+    @patch("wichy.llm_backend.OpenAI")
+    def test_unknown_backend_raises_exact_value_error(self, mock_openai):
+        """Unknown provider prefixes raise the exact documented message."""
+        with pytest.raises(ValueError) as exc_info:
+            select_transport("bogus/model", SimpleNamespace())
+
+        assert (
+            str(exc_info.value)
+            == "Unknown backend: bogus. Use 'ollama', 'llama_cpp', 'open_router', "
+            "'generic', or 'config', got model string: bogus/model"
+        )
+        mock_openai.assert_not_called()
+
+
+class TestProviderBodyMatrix:
+    """Exact provider bodies through public call() with real selection."""
+
+    _SETTINGS_BY_PROVIDER = {
+        "ollama": {"ollama_base_url": "http://localhost:11434/v1"},
+        "llama_cpp": {"llama_cpp_base_url": "http://localhost:8080"},
+        "open_router": {
+            "openrouter_base_url": "https://openrouter.ai/api/v1",
+            "openrouter_api_key": "sk-or-test",
+        },
+        "generic": {"openai_api_key": "sk-generic-test"},
+        "config": {},
+    }
+
+    @pytest.mark.parametrize(
+        "provider,model_str,expected_body",
+        [
+            ("ollama", "ollama/llama-3.2", {}),
+            ("llama_cpp", "llama_cpp/ignored-model", {}),
+            (
+                "open_router",
+                "open_router/meta/llama",
+                {"provider": {"allow_fallbacks": True, "sort": "price"}},
+            ),
+            ("generic", "generic/localhost:8080##llama-3", {}),
+            ("config", None, {}),
+            ("config", None, {"provider": {"allow_fallbacks": True}}),
+        ],
+    )
+    @pytest.mark.parametrize("raw", [False, True], ids=["plain", "raw"])
+    @patch("wichy.llm_backend.enqueue_exchange")
+    @patch("wichy.llm_backend.create_log_run")
+    @patch("wichy.llm_backend.OpenAI")
+    def test_provider_body_matrix(
+        self,
+        mock_openai,
+        mock_create_log_run,
+        mock_enqueue_exchange,
+        provider,
+        model_str,
+        expected_body,
+        raw,
+        tmp_path,
+    ):
+        """Each provider forwards its exact body through the selected method."""
+        if provider == "config":
+            config_file = tmp_path / "backend.json"
+            config_data = {
+                "base_url": "http://localhost:9200/v1",
+                "model": "config-model",
+                "api_key": "sk-config",
+            }
+            if expected_body:
+                config_data["extra_body"] = expected_body
+            config_file.write_text(json.dumps(config_data))
+            model_str = f"config/{config_file}"
+
+        settings_obj = SimpleNamespace(
+            max_backend_connections=None,
+            show_reasoning_extract_prefix_and_suffix=False,
+            **self._SETTINGS_BY_PROVIDER[provider],
+        )
+        mock_create_log_run.side_effect = lambda _settings: (
+            LogRun(
+                call_id="matrix",
+                capture=LogCaptureSettings(),
+                writer=WriterSettings(),
+            )
+            if raw
+            else None
+        )
+
+        captured = {}
+        method_name = "create_raw" if raw else "create"
+
+        def capture(selected_transport, request):
+            captured["request"] = request
+            if raw:
+                raw_response = MagicMock()
+                raw_response.parse.return_value = _make_completion_response("matrix")
+                return raw_response
+            return _make_completion_response("matrix")
+
+        with patch("wichy.llm_backend.settings", settings_obj):
+            transport = select_transport(model_str, settings_obj)
+            with patch.object(OpenAITransport, method_name, capture):
+                result = call(
+                    [{"role": "user", "content": "hi"}],
+                    model_str=model_str,
+                )
+
+        assert result.message.content == "matrix"
+        request = captured["request"]
+        assert isinstance(request, CompletionRequest)
+        assert request.model == transport.model
+        assert request.extra_body == expected_body
+        if raw:
+            mock_openai.return_value.chat.completions.create.assert_not_called()
+        else:
+            mock_openai.return_value.chat.completions.with_raw_response.create.assert_not_called()
+        mock_create_log_run.assert_called_once_with(settings_obj)
+
+
+class TestOpenAITransport:
+    """Unit tests for the OpenAITransport SDK call surface."""
+
+    def _transport(self, extra_body=None):
+        return OpenAITransport(
+            client=MagicMock(),
+            backend="ollama",
+            model="ollama-model",
+            extra_body=extra_body if extra_body is not None else {},
+        )
+
+    def test_create_forwards_exact_sdk_keywords(self):
+        """create() forwards model/messages/tools/allowlisted args/extra_body."""
+        transport = self._transport(extra_body={"provider": {"sort": "price"}})
+        request = CompletionRequest(
+            model="request-model",
+            messages=[{"role": "user", "content": "hi"}],
+            tool_defs=[{"type": "function"}],
+            forwarded={"temperature": 0.2, "max_tokens": 32},
+            extra_body={"provider": {"sort": "price"}},
+        )
+
+        result = transport.create(request)
+
+        transport.client.chat.completions.create.assert_called_once_with(
+            model="request-model",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[{"type": "function"}],
+            temperature=0.2,
+            max_tokens=32,
+            extra_body={"provider": {"sort": "price"}},
+        )
+        assert result is transport.client.chat.completions.create.return_value
+
+    def test_create_copies_extra_body_for_each_call(self):
+        """Each create() call gets an independent extra_body copy, even when {}."""
+        transport = self._transport()
+        transport.client.chat.completions.create.side_effect = [
+            _make_completion_response("first"),
+            _make_completion_response("second"),
+        ]
+        first_request = CompletionRequest(model="m", messages=[], extra_body={})
+        second_request = CompletionRequest(model="m", messages=[], extra_body={})
+
+        transport.create(first_request)
+        transport.create(second_request)
+
+        calls = transport.client.chat.completions.create.call_args_list
+        first_body = calls[0].kwargs["extra_body"]
+        second_body = calls[1].kwargs["extra_body"]
+        assert first_body == {}
+        assert second_body == {}
+        assert first_body is not first_request.extra_body
+        assert second_body is not second_request.extra_body
+        assert first_body is not second_body
+
+    def test_create_raw_forwards_exact_sdk_keywords(self):
+        """create_raw() uses with_raw_response and forwards the same keywords."""
+        transport = self._transport(extra_body={"flag": True})
+        request = CompletionRequest(
+            model="raw-model",
+            messages=[{"role": "user", "content": "raw"}],
+            tool_defs=None,
+            forwarded={"top_p": 0.5},
+            extra_body={"flag": True},
+        )
+        raw = MagicMock()
+        transport.client.chat.completions.with_raw_response.create.return_value = raw
+
+        result = transport.create_raw(request)
+
+        transport.client.chat.completions.with_raw_response.create.assert_called_once_with(
+            model="raw-model",
+            messages=[{"role": "user", "content": "raw"}],
+            tools=None,
+            top_p=0.5,
+            extra_body={"flag": True},
+        )
+        assert result is raw
+        raw.parse.assert_not_called()
+
+    def test_create_raw_copies_extra_body(self):
+        """create_raw() also hands the SDK a fresh copy of the body."""
+        transport = self._transport()
+        request = CompletionRequest(model="m", messages=[], extra_body={})
+
+        transport.create_raw(request)
+
+        kwargs = (
+            transport.client.chat.completions.with_raw_response.create.call_args.kwargs
+        )
+        assert kwargs["extra_body"] == {}
+        assert kwargs["extra_body"] is not request.extra_body
+
+
+class TestSubstitutedTransportRequestBuilding:
+    """Request construction through public call() with a fake transport."""
+
+    @patch("wichy.llm_backend.settings")
+    @patch("wichy.llm_backend.select_transport")
+    def test_call_builds_request_and_merges_forwarded_args(
+        self, mock_select_transport, mock_settings
+    ):
+        """call() filters args, merges kwargs last, and copies transport body."""
+        mock_settings.max_backend_connections = None
+        mock_settings.show_reasoning_extract_prefix_and_suffix = False
+
+        transport = MagicMock()
+        transport.backend = "ollama"
+        transport.model = "transport-model"
+        transport.extra_body = {"provider": {"allow_fallbacks": True}}
+        transport.create.return_value = _make_completion_response("done")
+        mock_select_transport.return_value = transport
+
+        captured = {}
+
+        def capture(request):
+            captured["request"] = request
+            return _make_completion_response("done")
+
+        transport.create.side_effect = capture
+
+        context = [{"role": "user", "content": "hi"}]
+        tool_defs = [{"type": "function", "function": {"name": "f"}}]
+        result = call(
+            context,
+            tool_defs=tool_defs,
+            model_str="ollama/ignored",
+            extra_args={"temperature": 0.1, "not_allowed": True},
+            temperature=0.9,
+            top_p=0.5,
+            bogus_arg="dropped",
+            extra_body={"caller": True},
+        )
+
+        assert result.message.content == "done"
+        transport.create.assert_called_once()
+        request = captured["request"]
+        assert isinstance(request, CompletionRequest)
+        assert request.model == "transport-model"
+        assert request.messages == context
+        assert request.tool_defs == tool_defs
+        assert request.forwarded == {"temperature": 0.9, "top_p": 0.5}
+        assert request.extra_body == {"provider": {"allow_fallbacks": True}}
+        assert request.extra_body is not transport.extra_body
+
+    @patch("wichy.llm_backend.settings")
+    @patch("wichy.llm_backend.select_transport")
+    def test_call_falsy_non_dict_extra_args_is_ignored(
+        self, mock_select_transport, mock_settings
+    ):
+        """A falsy non-dict extra_args skips dict validation and adds nothing."""
+        mock_settings.max_backend_connections = None
+        mock_settings.show_reasoning_extract_prefix_and_suffix = False
+
+        transport = MagicMock()
+        transport.backend = "ollama"
+        transport.model = "m"
+        transport.extra_body = {}
+        transport.create.return_value = _make_completion_response()
+        mock_select_transport.return_value = transport
+
+        call(
+            [{"role": "user", "content": "hi"}],
+            model_str="ollama/ignored",
+            extra_args=[],
+            max_tokens=11,
+        )
+
+        request = transport.create.call_args.args[0]
+        assert request.forwarded == {"max_tokens": 11}
+        assert request.extra_body == {}
+
+    @patch("wichy.llm_backend.settings")
+    @patch("wichy.llm_backend.select_transport")
+    def test_call_truthy_non_dict_extra_args_raises_exact_type_error(
+        self, mock_select_transport, mock_settings
+    ):
+        """A truthy non-dict extra_args raises before the transport is used."""
+        mock_settings.max_backend_connections = None
+        mock_settings.show_reasoning_extract_prefix_and_suffix = False
+
+        transport = MagicMock()
+        transport.backend = "ollama"
+        transport.model = "m"
+        transport.extra_body = {}
+        mock_select_transport.return_value = transport
+
+        with pytest.raises(TypeError) as exc_info:
+            call(
+                [{"role": "user", "content": "hi"}],
+                model_str="ollama/ignored",
+                extra_args="not-a-dict",
+            )
+
+        assert str(exc_info.value) == "extra_args must be a dict if provided"
+        transport.create.assert_not_called()
+
+
+class TestRealPathRetries:
+    """Retry coverage through real selection and real OpenAITransport."""
+
+    @patch("wichy.llm_backend.time.sleep")
+    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.settings")
+    def test_rate_limit_retries_then_succeeds_with_real_transport(
+        self, mock_settings, mock_openai, mock_sleep
+    ):
+        """Rate-limit errors retry the same real transport until success."""
+        mock_settings.ollama_base_url = "http://localhost:11434/v1"
+        mock_settings.max_backend_connections = None
+        mock_settings.show_reasoning_extract_prefix_and_suffix = False
+
+        rate_limit_error = Exception(
+            "Error code: 429 - temporarily rate-limited upstream"
+        )
+        client = MagicMock()
+        mock_openai.return_value = client
+        client.chat.completions.create.side_effect = [
+            rate_limit_error,
+            rate_limit_error,
+            _make_completion_response("recovered"),
+        ]
+
+        result = call([{"role": "user", "content": "hi"}], model_str="ollama/test")
+
+        assert result.message.content == "recovered"
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:11434/v1",
+            api_key="ollama",
+        )
+        assert client.chat.completions.create.call_count == 3
+        assert mock_sleep.call_count == 2
+
+    @patch("wichy.llm_backend.time.sleep")
+    @patch("wichy.llm_backend.OpenAI")
+    @patch("wichy.llm_backend.settings")
+    def test_empty_choices_exhausts_with_single_real_client(
+        self, mock_settings, mock_openai, mock_sleep
+    ):
+        """Empty choices exhaust retries on one client and raise a typed error."""
+        mock_settings.ollama_base_url = "http://localhost:11434/v1"
+        mock_settings.max_backend_connections = None
+        mock_settings.show_reasoning_extract_prefix_and_suffix = False
+
+        client = MagicMock()
+        mock_openai.return_value = client
+        client.chat.completions.create.side_effect = (
+            lambda *args, **kwargs: _make_empty_choices_response()
+        )
+
+        with pytest.raises(LLMBackendUnhandledException) as exc_info:
+            call([{"role": "user", "content": "hi"}], model_str="ollama/test")
+
+        assert "API did not return choices" in str(exc_info.value)
+        mock_openai.assert_called_once_with(
+            base_url="http://localhost:11434/v1",
+            api_key="ollama",
+        )
+        assert client.chat.completions.create.call_count == MAX_RETRIES + 1
+        assert mock_sleep.call_count == MAX_RETRIES

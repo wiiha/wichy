@@ -1,7 +1,8 @@
 import threading
 import time
+from dataclasses import dataclass, field
 from threading import Semaphore
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Protocol, Union
 
 from openai import BadRequestError, OpenAI
 from pydantic import BaseModel
@@ -377,6 +378,112 @@ def _get_backend_semaphore() -> Optional[Semaphore]:
     return _semaphore
 
 
+@dataclass
+class CompletionRequest:
+    """A single completion request handed to a transport."""
+
+    model: str
+    messages: Any
+    tool_defs: Any = None
+    forwarded: Dict[str, Any] = field(default_factory=dict)
+    extra_body: Dict[str, Any] = field(default_factory=dict)
+
+
+class Transport(Protocol):
+    """Internal transport protocol for issuing completion requests."""
+
+    backend: str
+    model: str
+    extra_body: Dict[str, Any]
+
+    def create(self, request: CompletionRequest) -> Any: ...
+
+    def create_raw(self, request: CompletionRequest) -> Any: ...
+
+
+@dataclass
+class OpenAITransport:
+    """OpenAI-backed transport holding a single configured client."""
+
+    client: OpenAI
+    backend: str
+    model: str
+    extra_body: Dict[str, Any] = field(default_factory=dict)
+
+    def create(self, request: CompletionRequest) -> Any:
+        return self.client.chat.completions.create(
+            model=request.model,
+            messages=request.messages,
+            tools=request.tool_defs,
+            **request.forwarded,
+            extra_body={**request.extra_body},
+        )
+
+    def create_raw(self, request: CompletionRequest) -> Any:
+        return self.client.chat.completions.with_raw_response.create(
+            model=request.model,
+            messages=request.messages,
+            tools=request.tool_defs,
+            **request.forwarded,
+            extra_body={**request.extra_body},
+        )
+
+
+def select_transport(model_str: str, settings: Any) -> OpenAITransport:
+    """Resolve a model string to a configured :class:`OpenAITransport`.
+
+    Mirrors the provider resolution performed by ``_call_impl`` without
+    changing runtime behavior.
+    """
+    backend, model_name = backend_and_model_from_model_str(model_str)
+
+    extra_body: Dict[str, Any] = {}
+    model = None
+    if backend == "ollama":
+        client = OpenAI(
+            base_url=settings.ollama_base_url,
+            api_key="ollama",
+        )
+        if model_name is None:
+            raise ValueError("parameter model_name is required for backend ollama.")
+        model = model_name
+    elif backend == "llama_cpp":
+        client = OpenAI(base_url=settings.llama_cpp_base_url, api_key="sk-local")
+        model = "model-set-by-llama-server"
+    elif backend == "open_router":
+        api_key = settings.openrouter_api_key
+        if api_key is None:
+            raise ValueError(
+                "using backend open_router requires env variable OPEN_ROUTER_API_KEY, it is missing."
+            )
+        client = OpenAI(
+            base_url=settings.openrouter_base_url,
+            api_key=api_key,
+        )
+        model = model_name
+        extra_body = {"provider": {"allow_fallbacks": True, "sort": "price"}}
+    elif backend == "generic":
+        base_url, model = parse_generic_backend(model_str)
+        api_key = settings.openai_api_key or "sk-generic"
+        client = OpenAI(base_url=base_url, api_key=api_key)
+    elif backend == "config":
+        base_url, api_key, model, cfg_extra_body = resolve_config_backend(model_str)
+        client = OpenAI(base_url=base_url, api_key=api_key)
+        if cfg_extra_body:
+            extra_body = cfg_extra_body
+    else:
+        raise ValueError(
+            f"Unknown backend: {backend}. Use 'ollama', 'llama_cpp', 'open_router', 'generic', or 'config', got model string: {model_str}"
+        )
+
+    return OpenAITransport(
+        client=client,
+        backend=backend,
+        model=model,
+        extra_body=extra_body,
+    )
+
+
 def call(context, tool_defs=None, model_str=None, extra_args=None, **extra_kwargs):
     """
     Call an LLM backend with the given context and tools.
@@ -392,12 +499,30 @@ def call(context, tool_defs=None, model_str=None, extra_args=None, **extra_kwarg
 
     sem = _get_backend_semaphore()
     if sem is None:
+        if model_str is None:
+            raise ValueError("missing value for parameter model_str, cannot be None.")
+        transport = select_transport(model_str, settings)
         return _call_impl(
-            context, tool_defs, model_str, extra_args, _log_run=log_run, **extra_kwargs
+            context,
+            tool_defs,
+            model_str,
+            extra_args,
+            _log_run=log_run,
+            _transport=transport,
+            **extra_kwargs,
         )
     with sem:
+        if model_str is None:
+            raise ValueError("missing value for parameter model_str, cannot be None.")
+        transport = select_transport(model_str, settings)
         return _call_impl(
-            context, tool_defs, model_str, extra_args, _log_run=log_run, **extra_kwargs
+            context,
+            tool_defs,
+            model_str,
+            extra_args,
+            _log_run=log_run,
+            _transport=transport,
+            **extra_kwargs,
         )
 
 
@@ -406,6 +531,8 @@ def _call_impl(
     tool_defs=None,
     model_str=None,
     extra_args=None,
+    *,
+    _transport: Transport,
     retry_count: int = 0,
     _log_run: Optional[LogRun] = None,
     **extra_kwargs,
@@ -415,59 +542,12 @@ def _call_impl(
 
     extra_args: optional dict of parameters to forward to client.chat.completions.create
     extra_kwargs: alternative way to pass forwarded parameters as kwargs
+    _transport: required transport selected by call() (private)
     retry_count: explicit retry counter for rate limit handling
     _log_run: optional logging run threaded through retries (private)
     """
-    if model_str is None:
-        raise ValueError("missing value for parameter model_str, cannot be None.")
-    backend, model_name = backend_and_model_from_model_str(model_str)
-
-    # Configure client based on backend
-    backend_specific_headers: dict = {}
-    model = None
-    if backend == "ollama":
-        client = OpenAI(
-            base_url=settings.ollama_base_url,
-            api_key="ollama",
-        )
-        if model_name is None:
-            raise ValueError("parameter model_name is required for backend ollama.")
-        model = model_name
-
-    elif backend == "llama_cpp":
-        client = OpenAI(base_url=settings.llama_cpp_base_url, api_key="sk-local")
-        model = "model-set-by-llama-server"
-    elif backend == "open_router":
-        api_key = settings.openrouter_api_key
-        if api_key is None:
-            raise ValueError(
-                "using backend open_router requires env variable OPEN_ROUTER_API_KEY, it is missing."
-            )
-        client = OpenAI(
-            base_url=settings.openrouter_base_url,
-            api_key=api_key,
-        )
-        model = model_name
-        backend_specific_headers = {
-            "provider": {
-                "allow_fallbacks": True,
-                "sort": "price",
-                # "data_collection": "deny",
-            },
-        }
-    elif backend == "generic":
-        base_url, model = parse_generic_backend(model_str)
-        api_key = settings.openai_api_key or "sk-generic"
-        client = OpenAI(base_url=base_url, api_key=api_key)
-    elif backend == "config":
-        base_url, api_key, model, cfg_extra_body = resolve_config_backend(model_str)
-        client = OpenAI(base_url=base_url, api_key=api_key)
-        if cfg_extra_body:
-            backend_specific_headers = cfg_extra_body
-    else:
-        raise ValueError(
-            f"Unknown backend: {backend}. Use 'ollama', 'llama_cpp', 'open_router', 'generic', or 'config', got model string: {model_str}"
-        )
+    backend = _transport.backend
+    model = _transport.model
 
     # Build forwarded arguments
     forwarded = {}
@@ -479,6 +559,14 @@ def _call_impl(
 
     # keep only allowed keys to avoid invalid API errors
     forwarded = {k: v for k, v in forwarded.items() if k in ALLOWED_FORWARD_KEYS}
+
+    request = CompletionRequest(
+        model=model,
+        messages=context,
+        tool_defs=tool_defs,
+        forwarded=forwarded,
+        extra_body={**_transport.extra_body},
+    )
 
     # Make the API call
     console.log(f"calling llm endpoint [backend={backend}, model={model}]")
@@ -598,6 +686,7 @@ def _call_impl(
             tool_defs=tool_defs,
             model_str=model_str,
             extra_args=extra_args,
+            _transport=_transport,
             retry_count=retry_count + 1,
             _log_run=_log_run,
             **extra_kwargs,
@@ -606,22 +695,9 @@ def _call_impl(
     raw: Any = None
     try:
         if _log_run is None:
-            response = client.chat.completions.create(
-                model=model,
-                messages=context,
-                tools=tool_defs,
-                **forwarded,
-                extra_body={**backend_specific_headers},
-            )
-            raw = None
+            response = _transport.create(request)
         else:
-            raw = client.chat.completions.with_raw_response.create(
-                model=model,
-                messages=context,
-                tools=tool_defs,
-                **forwarded,
-                extra_body={**backend_specific_headers},
-            )
+            raw = _transport.create_raw(request)
             response = raw.parse()
     except BadRequestError as e:
         context_len_error = False
