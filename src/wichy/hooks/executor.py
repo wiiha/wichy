@@ -64,6 +64,7 @@ class HookExecutor:
         output: Optional[str] = None,
         error: Optional[Exception] = None,
         killed: bool = False,
+        hook_request_stop: Optional[Any] = None,
     ) -> HookContext:
         """Build a HookContext with all fields populated.
 
@@ -74,6 +75,8 @@ class HookExecutor:
             output: Tool output/result (for post-tool hooks)
             error: Exception if tool failed
             killed: True if the call was force-stopped by the user
+            hook_request_stop: Optional callback a hook can use to request a
+                cooperative root-turn stop
 
         Returns:
             A fully populated HookContext
@@ -90,6 +93,7 @@ class HookExecutor:
             output=output,
             error=error,
             killed=killed,
+            _request_stop=hook_request_stop,
         )
 
     @staticmethod
@@ -97,6 +101,7 @@ class HookExecutor:
         tool_instance: Any,
         tool_name: str,
         input_args: Dict[str, Any],
+        hook_request_stop: Optional[Any] = None,
     ) -> HookExecutionResult:
         """Run all pre-tool hooks for a tool execution.
 
@@ -104,6 +109,7 @@ class HookExecutor:
             tool_instance: The tool instance being executed
             tool_name: Tool name (e.g., "bash")
             input_args: Validated input arguments
+            hook_request_stop: Optional callback forwarded to the hook context
 
         Returns:
             HookExecutionResult with approval status and any modifications
@@ -119,6 +125,7 @@ class HookExecutor:
             tool_instance=tool_instance,
             tool_name=tool_name,
             input_args=input_args,
+            hook_request_stop=hook_request_stop,
         )
 
         # Track modified input across hooks
@@ -265,6 +272,8 @@ class HookExecutor:
         elif hook_type == HookType.PRE_RESPONSE_TO_USER:
             initial_output = response_content
 
+        accessor = getattr(agent, "_active_hook_request_stop", None)
+        hook_request_stop = accessor() if callable(accessor) else None
         hook_ctx = HookContext(
             tool_name=None,
             tool_instance=None,
@@ -277,6 +286,7 @@ class HookExecutor:
             output=initial_output,
             hook_type=hook_type,
             event_data=event_data,
+            _request_stop=hook_request_stop,
         )
 
         # Execute each hook in priority order
@@ -463,6 +473,7 @@ class HookExecutor:
         output: str,
         error: Optional[Exception] = None,
         killed: bool = False,
+        hook_request_stop: Optional[Any] = None,
     ) -> HookExecutionResult:
         """Run all post-tool hooks for a tool execution.
 
@@ -475,6 +486,7 @@ class HookExecutor:
             killed: True if the call was force-stopped by the user
                 (hooks see the kill notice as output and can tell it
                 apart from a normal success)
+            hook_request_stop: Optional callback forwarded to the hook context
 
         Returns:
             HookExecutionResult with approval status and any modifications
@@ -493,6 +505,7 @@ class HookExecutor:
             output=output,
             error=error,
             killed=killed,
+            hook_request_stop=hook_request_stop,
         )
 
         # Track modified output across hooks

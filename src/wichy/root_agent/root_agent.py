@@ -1,3 +1,5 @@
+import threading
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -60,6 +62,12 @@ class ContextResetStrategies(str, Enum):
     SUMMARY = "summary"
 
 
+@dataclass
+class _TurnStopState:
+    requested: threading.Event = field(default_factory=threading.Event)
+    stopped: bool = False
+
+
 class RootAgent(AgentCore):
     def __init__(
         self,
@@ -82,6 +90,9 @@ class RootAgent(AgentCore):
     ):
         super().__init__()
         self._llm_invoker_factory = llm_invoker_factory
+        self._turn_stop_lock = threading.Lock()
+        self._turn_stop_current: Optional[_TurnStopState] = None
+        self._turn_stop_completed: Optional[_TurnStopState] = None
         if context is not None:
             self.context = context
         else:
@@ -271,6 +282,53 @@ class RootAgent(AgentCore):
             in_flight_reply=in_flight_reply,
         )
 
+    def request_stop(self) -> None:
+        with self._turn_stop_lock:
+            state = self._turn_stop_current
+            if state is not None:
+                state.requested.set()
+
+    def _active_hook_request_stop(self) -> Optional[Callable[[], None]]:
+        with self._turn_stop_lock:
+            state = self._turn_stop_current
+            if state is None or self._nudge_depth != 0:
+                return None
+
+        def request() -> None:
+            with self._turn_stop_lock:
+                if self._turn_stop_current is state and self._nudge_depth == 0:
+                    state.requested.set()
+
+        return request
+
+    def _last_turn_was_stopped(self) -> bool:
+        with self._turn_stop_lock:
+            state = self._turn_stop_completed
+            return state is not None and state.stopped
+
+    def _observe_stop(self, turn_state: _TurnStopState, nudge_turn: bool) -> bool:
+        if nudge_turn:
+            return False
+        first = False
+        with self._turn_stop_lock:
+            if not turn_state.requested.is_set() and not turn_state.stopped:
+                return False
+            if not turn_state.stopped:
+                turn_state.stopped = True
+                first = True
+        if first:
+            try:
+                user_console.print(
+                    "[dim][bold]→[/bold] Root Agent: [yellow]Stopped.[/yellow][/dim]"
+                )
+            except Exception:
+                pass
+            try:
+                self._emit_event("turn_stopped", {"stopped": True})
+            except Exception:
+                pass
+        return True
+
     def process(self, line: str) -> str | List[Dict[str, Any]] | None:
         # Generic turn framing: notify observers that a turn is starting, and
         # guarantee an end notification whatever the outcome. The finally is
@@ -278,26 +336,42 @@ class RootAgent(AgentCore):
         # watching turn state stays stuck "in flight" forever.
         # Exposed to external callers for the turn's duration, e.g. the "line"
         # field of the ON_TURN_ERROR hook payload.
+        turn_state = _TurnStopState()
+        with self._turn_stop_lock:
+            self._turn_stop_completed = None
+            self._turn_stop_current = turn_state
         self._current_user_line = line
         try:
             with self.turn_scope():
-                return self._process_turn(line)
+                return self._process_turn(line, turn_state)
         finally:
+            with self._turn_stop_lock:
+                if self._turn_stop_current is turn_state:
+                    self._turn_stop_current = None
+                    self._turn_stop_completed = turn_state
             self._current_user_line = None
 
-    def _process_turn(self, line: str) -> str | List[Dict[str, Any]] | None:
+    def _process_turn(
+        self, line: str, turn_state: Optional[_TurnStopState] = None
+    ) -> str | List[Dict[str, Any]] | None:
+        if turn_state is None:
+            turn_state = _TurnStopState()
         self._compacted_this_turn = False
         self._pending_compaction = False
         self._nudge_due = False
         try:
-            return self._process_turn_inner(line)
+            return self._process_turn_inner(line, turn_state)
         finally:
             self._compacted_this_turn = False
             self._pending_compaction = False
             self._nudge_due = False
             self._nudge_depth = 0
 
-    def _run_nudge_turn(self, nudge_text: str) -> None:
+    def _run_nudge_turn(
+        self, nudge_text: str, turn_state: Optional[_TurnStopState] = None
+    ) -> None:
+        if turn_state is None:
+            turn_state = _TurnStopState()
         saved_line = self._current_user_line
         saved_flags = (
             self._compacted_this_turn,
@@ -313,7 +387,7 @@ class RootAgent(AgentCore):
             self._pending_compaction = False
             self._nudge_due = False
             with self.turn_scope():
-                self._process_turn_inner(nudge_text, nudge_turn=True)
+                self._process_turn_inner(nudge_text, turn_state, nudge_turn=True)
         except Exception as e:
             console.log(f"[yellow]Post-compaction nudge turn failed: {e}[/yellow]")
         finally:
@@ -328,8 +402,14 @@ class RootAgent(AgentCore):
             self._reply_context = saved_reply_context
 
     def _process_turn_inner(
-        self, line: str, *, nudge_turn: bool = False
+        self,
+        line: str,
+        turn_state: Optional[_TurnStopState] = None,
+        *,
+        nudge_turn: bool = False,
     ) -> str | List[Dict[str, Any]] | None:
+        if turn_state is None:
+            turn_state = _TurnStopState()
         HookExecutor.run_context_hooks(
             HookType.PRE_USER_MESSAGE,
             agent=self,
@@ -363,6 +443,25 @@ class RootAgent(AgentCore):
         if not self._compacted_this_turn and self.check_token_threshold():
             if response.message.finish_reason == "tool_calls":
                 self._pending_compaction = True
+            else:
+                self._auto_compact_context()
+                self._compacted_this_turn = True
+                self._nudge_due = True
+
+        initial_deferral = self._pending_compaction
+        first_batch = True
+        current = response
+        while True:
+            if (
+                not nudge_turn
+                and current.message.finish_reason == "tool_calls"
+                and self._observe_stop(turn_state, nudge_turn)
+            ):
+                return None
+            if current.message.finish_reason != "tool_calls":
+                break
+            self.handle_tools(self.tools, current.message)
+            if first_batch and initial_deferral:
                 self.context.append(
                     {"role": ROLE_USER, "content": _COMPACTION_WARNING_MESSAGE}
                 )
@@ -370,12 +469,11 @@ class RootAgent(AgentCore):
                     "[dim][bold]→[/bold] Root Agent: "
                     "[yellow]Auto-compaction deferred until end of turn...[/yellow][/dim]"
                 )
-            else:
-                self._auto_compact_context()
-                self._compacted_this_turn = True
-                self._nudge_due = True
-        while self.handle_tools(self.tools, response.message):
-            response = invoker()
+            first_batch = False
+            if self._observe_stop(turn_state, nudge_turn):
+                return None
+            current = invoker()
+        response = current
 
         # Log token usage before final assistant response
         if response.usage:
@@ -430,7 +528,7 @@ class RootAgent(AgentCore):
                     {"role": ROLE_USER, "content": self._post_compaction_message}
                 )
                 if self._post_compaction_auto_process and self._nudge_depth == 0:
-                    self._run_nudge_turn(self._post_compaction_message)
+                    self._run_nudge_turn(self._post_compaction_message, turn_state)
 
         self._emit_event(
             "root_agent_response_ready",

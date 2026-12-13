@@ -220,6 +220,9 @@ class BaseTool(ABC, metaclass=ToolMeta):
         # A Code Mode coordinator may supply an already-registered record.
         # Reuse it instead of registering/replacing; keep the id consistent
         # with the record so the identity-checked finish finds it.
+        hook_request_stop = kwargs.pop("_hook_request_stop", None)
+        if not callable(hook_request_stop):
+            hook_request_stop = None
         supplied_record: Optional[kill_registry.KillRecord] = kwargs.pop(
             "_registry_record", None
         )
@@ -257,7 +260,14 @@ class BaseTool(ABC, metaclass=ToolMeta):
 
                 # Run pre-tool hooks
                 pre_result = HookExecutor.run_pre_hooks(
-                    self, self.name, validated_params.model_dump()
+                    self,
+                    self.name,
+                    validated_params.model_dump(),
+                    **(
+                        {"hook_request_stop": hook_request_stop}
+                        if hook_request_stop is not None
+                        else {}
+                    ),
                 )
 
                 # If pre-hook denied execution, return error immediately
@@ -366,6 +376,11 @@ class BaseTool(ABC, metaclass=ToolMeta):
                         res,
                         error=execution_error,
                         killed=killed,
+                        **(
+                            {"hook_request_stop": hook_request_stop}
+                            if hook_request_stop is not None
+                            else {}
+                        ),
                     )
 
                     # Use modified output if hooks changed it. A killed

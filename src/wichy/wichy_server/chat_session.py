@@ -71,8 +71,9 @@ class ChatSession:
                     result = self.root_agent.process(settings.wake_up_message)
                 finally:
                     self._turn_started_at = None
-                result = strip_thinking_content(result)
-                self._print_assistant_response(result)
+                if not self._root_turn_was_stopped():
+                    result = strip_thinking_content(result)
+                    self._print_assistant_response(result)
             except BaseException as e:
                 self._print_failure(e)
 
@@ -93,6 +94,10 @@ class ChatSession:
                     result = self.root_agent.process(line)
                 finally:
                     self._turn_started_at = None
+                if self._root_turn_was_stopped():
+                    self._last_error_type = None
+                    self._repeat_count = 0
+                    continue
                 result = strip_thinking_content(result)
                 self._print_assistant_response(result)
                 self._last_error_type = None
@@ -142,6 +147,13 @@ class ChatSession:
             except BaseException as e:
                 self._print_failure(e)
                 continue
+
+    def _root_turn_was_stopped(self) -> bool:
+        """Return True only when the root agent reports a stopped turn."""
+        accessor = getattr(self.root_agent, "_last_turn_was_stopped", None)
+        if not callable(accessor):
+            return False
+        return accessor() is True
 
     def _print_failure(self, e: BaseException) -> None:
         """Report an unexpected failure without ending the loop."""

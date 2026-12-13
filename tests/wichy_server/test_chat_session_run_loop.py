@@ -35,11 +35,15 @@ class _StubRootAgent:
         self.agent_has_first_initiative = first_initiative
         self.display_name = display_name
         self._behavior = behavior
+        self.stopped = False
 
     def process(self, line):
         if self._behavior is not None:
             return self._behavior(line)
         return "ok"
+
+    def _last_turn_was_stopped(self):
+        return self.stopped
 
 
 class _FakeThread:
@@ -517,3 +521,115 @@ def test_repeat_guard_resets_on_processed_message():
         assert session._last_error_type is None
     finally:
         session.stop()
+
+
+# -- Stage 3: stopped-turn host rendering -----------------------------------
+
+
+def test_stopped_queued_turn_suppresses_rendering_and_returns_idle(
+    server_console,
+):
+    def behave(line):
+        agent.stopped = True
+        return None
+
+    agent = _StubRootAgent(behave)
+    session = ChatSession(root_agent=agent, cmd_checker=_StubChecker())
+    session._last_error_type = "RuntimeError"
+    session._repeat_count = 5
+    session.start()
+    try:
+        session.input_queue.put("go")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and session._repeat_count != 0:
+            time.sleep(0.02)
+        assert session._repeat_count == 0
+        assert session._last_error_type is None
+        assert session._thread.is_alive()
+
+        state = session.status()
+        assert state["status"] == "idle"
+        assert state["turn_seconds"] == 0.0
+        messages = server_console.get_messages()
+        assert not any("### Stub" in m for m in messages)
+    finally:
+        session.stop()
+
+
+def test_normal_empty_queued_turn_is_rendered(server_console):
+    agent = _StubRootAgent(lambda line: None)
+    session = ChatSession(root_agent=agent, cmd_checker=_StubChecker())
+    session.start()
+    try:
+        session.input_queue.put("go")
+        got = _drain_until(server_console, lambda ms: any("### Stub" in m for m in ms))
+        assert any("### Stub" in m for m in got)
+        assert session.status()["status"] == "idle"
+    finally:
+        session.stop()
+
+
+def test_stopped_wake_up_suppresses_rendering(server_console):
+    agent = _StubRootAgent(lambda line: None, first_initiative=True)
+    session = ChatSession(root_agent=agent, cmd_checker=_StubChecker())
+    original = chat_session_module.settings.wake_up_message
+    chat_session_module.settings.wake_up_message = "wake"
+    agent.stopped = True
+    session.start()
+    try:
+        time.sleep(0.1)
+        assert session._thread.is_alive()
+        assert session.status()["status"] == "idle"
+        assert not any("### Stub" in m for m in server_console.get_messages())
+    finally:
+        session.stop()
+        chat_session_module.settings.wake_up_message = original
+
+
+def test_stopped_turn_health_running_then_idle(monkeypatch, server_console):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def behave(line):
+        entered.set()
+        release.wait(timeout=3.0)
+        agent.stopped = True
+        return None
+
+    agent = _StubRootAgent(behave)
+    session = ChatSession(root_agent=agent, cmd_checker=_StubChecker())
+    app = _health_client(monkeypatch, "server", session)
+    session.start()
+    try:
+        session.input_queue.put("go")
+        assert entered.wait(timeout=3.0)
+
+        with app.test_client() as client:
+            data = json.loads(client.get("/health").data)
+        assert set(data) == {
+            "status",
+            "mode",
+            "chat_available",
+            "session",
+            "thread_alive",
+            "session_status",
+            "turn_seconds",
+        }
+        assert data["thread_alive"] is True
+        assert data["session_status"] == "running"
+
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and session.status()["status"] != "idle":
+            time.sleep(0.02)
+
+        with app.test_client() as client:
+            data = json.loads(client.get("/health").data)
+        assert data["thread_alive"] is True
+        assert data["session_status"] == "idle"
+        assert data["turn_seconds"] == 0.0
+        assert session._thread.is_alive()
+    finally:
+        release.set()
+        session.stop()
+        server_api.set_active_session(None)

@@ -709,6 +709,7 @@ class TestTurnFlags:
     def _make_agent(self, messages, llm_invoker_factory=None):
         mock_context = MagicMock()
         mock_context.return_value = messages
+        mock_context.side_effect = lambda *args, **kwargs: list(messages)
         mock_context.context = messages
         mock_context.__len__ = MagicMock(return_value=len(messages))
         mock_context.append = MagicMock()
@@ -766,9 +767,9 @@ class TestSite1Deferral:
 
     def _make_agent(self, messages):
         mock_context = MagicMock()
-        mock_context.return_value = messages
+        mock_context.side_effect = lambda *args, **kwargs: list(messages)
         mock_context.context = messages
-        mock_context.__len__ = MagicMock(return_value=len(messages))
+        mock_context.__len__ = MagicMock(side_effect=lambda: len(messages))
         mock_context.append = Mock(side_effect=lambda entry: messages.append(entry))
         mock_context.add_log = MagicMock()
         mock_context.start_watching = MagicMock()
@@ -816,25 +817,28 @@ class TestSite1Deferral:
         )
 
     def test_site1_tool_call_crossing_defers_and_warns(self):
-        """A tool-call crossing sets the pending flag and warns instead of compacting."""
+        """A completed initial batch warns, then the deferred compaction runs."""
         messages = [{"role": "system", "content": "You are a helpful assistant."}]
         agent = self._make_agent(messages)
         response = self._mock_response(
             "I will use a tool.", 2000, tool_calls=[self._tool_call()]
         )
+        final_response = self._mock_response("Here is the final answer.", 500)
         pending_seen = []
 
         def fake_handle_tools(tools, resp):
             pending_seen.append(agent._pending_compaction)
-            return False
+            # Complete one batch, then report no further tool calls.
+            return len(pending_seen) == 1
 
         calls = []
-        agent._llm_invoker_factory = fake_invoker_factory([response], calls)
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [response, final_response], calls
+        )
 
         with (
             patch.object(agent, "_auto_compact_context") as mock_auto_compact,
             patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
-            patch.object(agent, "check_token_threshold", side_effect=[True, False]),
         ):
             agent.process("Hello")
 
@@ -842,9 +846,9 @@ class TestSite1Deferral:
         assert mock_auto_compact.call_count == 1
         assert (
             mock_auto_compact.call_args.kwargs["in_flight_reply"]["content"]
-            == "I will use a tool."
+            == "Here is the final answer."
         )
-        assert len(calls) == 1
+        assert len(calls) == 2
         assert self._has_warning(messages)
 
     def test_site1_final_answer_crossing_compacts_immediately(self):
@@ -861,40 +865,50 @@ class TestSite1Deferral:
         assert mock_auto_compact.call_count == 1
         assert not self._has_warning(messages)
 
-    def test_site1_warning_precedes_assistant_tool_call_append(self):
-        """The deferred warning is appended before the assistant tool-call entry."""
+    def test_site1_warning_follows_tool_results(self):
+        """The deferred warning is appended after tool results are recorded."""
         messages = [{"role": "system", "content": "You are a helpful assistant."}]
         agent = self._make_agent(messages)
         response = self._mock_response(
             "I will use a tool.", 2000, tool_calls=[self._tool_call()]
         )
+        final_response = self._mock_response("Here is the final answer.", 500)
+        calls = []
 
-        def fake_handle_tools(tools, resp):
-            messages.append(
-                {"role": "assistant", "content": "tool call", "tool_calls": [{}]}
-            )
-            return False
+        def fake_tool_call(tools, item, inject_model_str=False):
+            tool_entry = {
+                "role": "tool",
+                "tool_call_id": item.id,
+                "content": "ok",
+            }
+            return (tool_entry, None)
 
-        agent._llm_invoker_factory = fake_invoker_factory([response])
+        agent._llm_invoker_factory = fake_invoker_factory(
+            [response, final_response], calls
+        )
 
         with (
             patch.object(agent, "_auto_compact_context"),
-            patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
+            patch.object(agent, "_tool_call", side_effect=fake_tool_call),
         ):
             agent.process("Hello")
 
+        assistant_index = next(
+            idx
+            for idx, entry in enumerate(messages)
+            if entry.get("role") == "assistant" and "tool_calls" in entry
+        )
+        tool_result_index = next(
+            idx for idx, entry in enumerate(messages) if entry.get("role") == "tool"
+        )
         warning_index = next(
             idx
             for idx, entry in enumerate(messages)
             if entry.get("role") == "user"
             and "compaction will occur" in str(entry.get("content", ""))
         )
-        tool_call_index = next(
-            idx
-            for idx, entry in enumerate(messages)
-            if entry.get("role") == "assistant" and "tool_calls" in entry
-        )
-        assert warning_index < tool_call_index
+        assert assistant_index < tool_result_index < warning_index
+        assert len(calls) == 2
 
     def test_site1_deferred_console_notice(self):
         """The deferred branch prints the auto-compaction deferred notice."""
@@ -904,10 +918,14 @@ class TestSite1Deferral:
             "I will use a tool.", 2000, tool_calls=[self._tool_call()]
         )
 
-        def fake_handle_tools(tools, resp):
-            return False
+        final_response = self._mock_response("Here is the final answer.", 500)
+        handle_calls = []
 
-        agent._llm_invoker_factory = fake_invoker_factory([response])
+        def fake_handle_tools(tools, resp):
+            handle_calls.append(resp)
+            return len(handle_calls) == 1
+
+        agent._llm_invoker_factory = fake_invoker_factory([response, final_response])
 
         with (
             patch.object(agent, "_auto_compact_context"),
@@ -925,9 +943,9 @@ class TestSite2PendingExecution:
 
     def _make_agent(self, messages, **kwargs):
         mock_context = MagicMock()
-        mock_context.return_value = messages
+        mock_context.side_effect = lambda *args, **kwargs: list(messages)
         mock_context.context = messages
-        mock_context.__len__ = MagicMock(return_value=len(messages))
+        mock_context.__len__ = MagicMock(side_effect=lambda: len(messages))
         mock_context.append = Mock(side_effect=lambda entry: messages.append(entry))
         mock_context.add_log = MagicMock()
         mock_context.start_watching = MagicMock()

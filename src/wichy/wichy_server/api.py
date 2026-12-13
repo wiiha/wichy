@@ -304,6 +304,14 @@ def register_routes(bp: Blueprint):
         backup = store._rotate()
         return jsonify({"status": "ok", "backup": backup.name if backup else None})
 
+    @bp.route("/root/stop", methods=["POST"])
+    def stop_root_turn():
+        root_agent = _get_active_root_agent()
+        if root_agent is None:
+            return jsonify({"error": "no active root agent"}), 503
+        root_agent.request_stop()
+        return jsonify({"status": "ok"})
+
     @bp.route("/root/status", methods=["GET"])
     @require_active_root_agent
     def get_root_status():

@@ -483,3 +483,103 @@ def test_run_context_hooks_exception_continues():
 
     assert executed == ["failing", "ok"]
     assert len(result.hooks_executed) == 1  # only the ok hook tracked
+
+
+class _NamedTool:
+    name = "test"
+
+
+def test_hook_context_default_request_stop_is_noop():
+    from wichy.hooks.context import HookContext
+
+    ctx = HookContext(tool_name="test", tool_instance=None)
+    ctx.request_stop()
+    assert ctx._request_stop is None
+    assert "_request_stop" not in repr(ctx)
+
+
+def test_pre_and_post_hooks_forward_stop_callback():
+    clear_hooks()
+    fired = []
+    seen = []
+
+    @pre_tool("test")
+    def pre(ctx):
+        seen.append(ctx._request_stop)
+        ctx.request_stop()
+        return HookResult.approve()
+
+    @post_tool("test")
+    def post(ctx):
+        seen.append(ctx._request_stop)
+        ctx.request_stop()
+        return HookResult.approve()
+
+    def callback():
+        fired.append(1)
+
+    HookExecutor.run_pre_hooks(_NamedTool(), "test", {}, hook_request_stop=callback)
+    HookExecutor.run_post_hooks(
+        _NamedTool(), "test", {}, output="out", hook_request_stop=callback
+    )
+    assert seen == [callback, callback]
+    assert fired == [1, 1]
+
+
+def test_hook_request_survives_hook_error():
+    clear_hooks()
+    fired = []
+    ran = []
+
+    @pre_tool("test", priority=10)
+    def boom(ctx):
+        ctx.request_stop()
+        raise RuntimeError("boom")
+
+    @pre_tool("test", priority=20)
+    def after(ctx):
+        ran.append(True)
+        return HookResult.approve()
+
+    result = HookExecutor.run_pre_hooks(
+        _NamedTool(), "test", {}, hook_request_stop=lambda: fired.append(1)
+    )
+    assert fired == [1]
+    assert ran == [True]
+    assert result.approved is True
+
+
+def test_lifecycle_stop_uses_only_private_accessor():
+    clear_hooks()
+    calls = []
+
+    class Root:
+        def _active_hook_request_stop(self):
+            return lambda: calls.append(1)
+
+    @session_start
+    def hook(ctx):
+        ctx.request_stop()
+        return HookResult.approve()
+
+    HookExecutor.run_context_hooks(HookType.SESSION_START, agent=Root())
+    assert calls == [1]
+
+
+def test_lifecycle_stop_is_noop_without_private_accessor():
+    clear_hooks()
+    seen = []
+
+    class Plain:
+        def request_stop(self):
+            raise AssertionError("public stop must not be used")
+
+    @session_start
+    def hook(ctx):
+        seen.append(ctx._request_stop)
+        ctx.request_stop()
+        return HookResult.approve()
+
+    HookExecutor.run_context_hooks(HookType.SESSION_START, agent=Plain())
+    HookExecutor.run_context_hooks(HookType.SESSION_START, agent=None)
+    assert seen == [None, None]

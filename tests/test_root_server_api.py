@@ -10,7 +10,10 @@ from flask import Blueprint, Flask
 from wichy.context.handler import ContextHandler
 from wichy.hooks import clear_hooks, HookResult, slash_command
 from wichy.slash_commands import SlashCommandChecker
+from wichy.wichy_server import api as server_api
 from wichy.wichy_server.api import register_routes, set_active_session
+from wichy.wichy_server.chat_session import ChatSession
+from wichy.wichy_server.input_queue import TrackedInputQueue
 
 
 class MockContext(ContextHandler):
@@ -44,6 +47,7 @@ class MockRootAgent:
         self._model_str = "ollama/kimi-k2.6:cloud"
         self.current_prompt_tokens = 1234
         self.auto_compact_threshold = 8000
+        self.request_stop = MagicMock()
 
     @property
     def name(self):
@@ -74,11 +78,13 @@ def client():
     app.register_blueprint(bp)
 
     set_active_session(None)
+    server_api.set_input_queue(None)
 
     with app.test_client() as client:
         yield client
 
     set_active_session(None)
+    server_api.set_input_queue(None)
 
 
 class TestRootContextEndpoint:
@@ -156,6 +162,14 @@ class TestRootStatusEndpoint:
         assert data["message_count"] == 0
         assert data["current_prompt_tokens"] == 1234
         assert data["auto_compact_threshold"] == 8000
+        assert set(data) == {
+            "model",
+            "name",
+            "display_name",
+            "message_count",
+            "current_prompt_tokens",
+            "auto_compact_threshold",
+        }
 
 
 class TestSlashCommandsEndpoint:
@@ -197,3 +211,69 @@ class TestSlashCommandsEndpoint:
         # never a substring a failure message could also contain.
         assert deploy["description"] == "Deploy the current branch"
         clear_hooks()
+
+
+class TestRootStopEndpoint:
+    def test_root_stop_no_session_503(self, client):
+        response = client.post("/server/api/root/stop")
+        assert response.status_code == 503
+        assert json.loads(response.data) == {"error": "no active root agent"}
+
+    def test_root_stop_active_returns_exact_body_and_calls_once(self, client):
+        agent = MockRootAgent()
+        session = MockSession(root_agent=agent)
+        session.stop = MagicMock()
+        session._thread = MagicMock()
+        q = TrackedInputQueue()
+        server_api.set_input_queue(q)
+        set_active_session(session)
+
+        response = client.post("/server/api/root/stop")
+
+        assert response.status_code == 200
+        assert json.loads(response.data) == {"status": "ok"}
+        agent.request_stop.assert_called_once_with()
+        session.stop.assert_not_called()
+        session._thread.join.assert_not_called()
+        assert server_api.get_input_queue() is q
+        assert q.snapshot() == []
+
+    def test_root_stop_repeated_and_idle_returns_200(self, client):
+        agent = MockRootAgent()
+        set_active_session(MockSession(root_agent=agent))
+
+        first = client.post("/server/api/root/stop")
+        second = client.post("/server/api/root/stop")
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert json.loads(first.data) == {"status": "ok"}
+        assert json.loads(second.data) == {"status": "ok"}
+        assert agent.request_stop.call_count == 2
+
+    def test_root_stop_ignores_arbitrary_body(self, client):
+        agent = MockRootAgent()
+        set_active_session(MockSession(root_agent=agent))
+
+        response = client.post(
+            "/server/api/root/stop",
+            data="not json",
+            content_type="text/plain",
+        )
+
+        assert response.status_code == 200
+        assert json.loads(response.data) == {"status": "ok"}
+        agent.request_stop.assert_called_once_with()
+
+    def test_root_stop_without_chat_session_thread(self, client):
+        agent = MockRootAgent()
+        holder = ChatSession(root_agent=agent, cmd_checker=MagicMock())
+        assert holder._thread is None
+        set_active_session(holder)
+
+        response = client.post("/server/api/root/stop")
+
+        assert response.status_code == 200
+        assert json.loads(response.data) == {"status": "ok"}
+        agent.request_stop.assert_called_once_with()
+        assert holder._thread is None

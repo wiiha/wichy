@@ -377,6 +377,15 @@ class AgentCore(ABC):
         args["_tool_call_id"] = tool_call_id
         args["_agent_id"] = self.agent_id
 
+        # Root-only hook stop capability; accessor returns None for nudge
+        # turns and is absent on TaskAgent, so no hidden kwarg is added.
+        hook_stop_accessor = getattr(self, "_active_hook_request_stop", None)
+        hook_request_stop = (
+            hook_stop_accessor() if callable(hook_stop_accessor) else None
+        )
+        if hook_request_stop is not None:
+            args["_hook_request_stop"] = hook_request_stop
+
         start_time = time.monotonic()
         with final_tools_scope(tools):
             try:

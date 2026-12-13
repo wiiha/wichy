@@ -6,7 +6,7 @@ This module provides the context object passed to every hook during execution.
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .types import HookType
@@ -76,3 +76,16 @@ class HookContext:
     hook_type: Optional["HookType"] = None
     lifecycle_event: Optional[str] = None
     event_data: Dict[str, Any] = field(default_factory=dict)
+    _request_stop: Optional[Callable[[], None]] = field(
+        default=None, repr=False, compare=False
+    )
+
+    def request_stop(self) -> None:
+        """Request a cooperative stop of the current root turn, if supported.
+
+        This is a no-op when no callback is attached, so direct tool calls,
+        slash commands, Code Mode-nested calls, TaskAgents, and nudge turns
+        remain unaffected.
+        """
+        if self._request_stop is not None:
+            self._request_stop()

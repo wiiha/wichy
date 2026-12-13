@@ -18,6 +18,7 @@ class TestRepl:
         agent.reset_context = MagicMock()
         agent.drop_last_context_entry = MagicMock()
         agent.agent_has_first_initiative = False
+        agent._last_turn_was_stopped.return_value = False
         return agent
 
     @pytest.fixture
@@ -248,3 +249,94 @@ class TestRepl:
 
         # process should be called only once (for valid input, not empty)
         mock_root_agent.process.assert_called_once_with("valid input")
+
+
+class TestReplStoppedTurnRendering(TestRepl):
+    def _run_once(self, mock_root_agent, mock_prompt_session, mock_cmd_checker):
+        mock_prompt_session.prompt.side_effect = ["input", EOFError]
+        repl = Repl(mock_root_agent, mock_prompt_session, mock_cmd_checker)
+        with pytest.raises(SystemExit):
+            repl.run()
+        return repl
+
+    def test_stopped_none_skips_stripping_and_rendering(
+        self, mock_root_agent, mock_prompt_session, mock_cmd_checker
+    ):
+        mock_root_agent.process.return_value = None
+        mock_root_agent._last_turn_was_stopped.return_value = True
+        repl = Repl(mock_root_agent, mock_prompt_session, mock_cmd_checker)
+
+        with (
+            patch.object(repl, "_print_assistant_response") as render,
+            patch("wichy.repl.strip_thinking_content") as strip,
+        ):
+            mock_prompt_session.prompt.side_effect = ["input", EOFError]
+            with pytest.raises(SystemExit):
+                repl.run()
+
+        strip.assert_not_called()
+        render.assert_not_called()
+
+    def test_normal_none_renders_as_before(
+        self, mock_root_agent, mock_prompt_session, mock_cmd_checker
+    ):
+        mock_root_agent.process.return_value = None
+        mock_root_agent._last_turn_was_stopped.return_value = False
+        repl = Repl(mock_root_agent, mock_prompt_session, mock_cmd_checker)
+
+        with (
+            patch.object(repl, "_print_assistant_response") as render,
+            patch("wichy.repl.strip_thinking_content", return_value="") as strip,
+        ):
+            mock_prompt_session.prompt.side_effect = ["input", EOFError]
+            with pytest.raises(SystemExit):
+                repl.run()
+
+        strip.assert_called_once_with(None)
+        render.assert_called_once_with("")
+
+    def test_absent_accessor_renders_normally(
+        self, mock_root_agent, mock_prompt_session, mock_cmd_checker
+    ):
+        del mock_root_agent._last_turn_was_stopped
+        repl = Repl(mock_root_agent, mock_prompt_session, mock_cmd_checker)
+
+        with patch.object(repl, "_print_assistant_response") as render:
+            mock_prompt_session.prompt.side_effect = ["input", EOFError]
+            with pytest.raises(SystemExit):
+                repl.run()
+
+        render.assert_called_once_with("Test response")
+
+    def test_non_boolean_accessor_renders_normally(
+        self, mock_root_agent, mock_prompt_session, mock_cmd_checker
+    ):
+        mock_root_agent._last_turn_was_stopped.return_value = "truthy"
+        repl = Repl(mock_root_agent, mock_prompt_session, mock_cmd_checker)
+
+        with patch.object(repl, "_print_assistant_response") as render:
+            mock_prompt_session.prompt.side_effect = ["input", EOFError]
+            with pytest.raises(SystemExit):
+                repl.run()
+
+        render.assert_called_once_with("Test response")
+
+    def test_wake_up_stopped_none_skips_rendering(
+        self, mock_root_agent, mock_prompt_session, mock_cmd_checker
+    ):
+        mock_root_agent.agent_has_first_initiative = True
+        mock_root_agent.process.return_value = None
+        mock_root_agent._last_turn_was_stopped.return_value = True
+        repl = Repl(mock_root_agent, mock_prompt_session, mock_cmd_checker)
+
+        with (
+            patch.object(repl, "_print_assistant_response") as render,
+            patch("wichy.repl.strip_thinking_content") as strip,
+        ):
+            mock_prompt_session.prompt.side_effect = [EOFError]
+            with pytest.raises(SystemExit):
+                repl.run()
+
+        mock_root_agent.process.assert_called_once()
+        strip.assert_not_called()
+        render.assert_not_called()

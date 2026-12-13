@@ -58,8 +58,9 @@ class Repl:
                     on_kill=self._print_killed_notice
                 ):
                     result = self.root_agent.process(settings.wake_up_message)
-                result = strip_thinking_content(result)
-                self._print_assistant_response(result)
+                if not self._root_turn_was_stopped():
+                    result = strip_thinking_content(result)
+                    self._print_assistant_response(result)
             except Exception as e:
                 user_console.print(
                     "[red bold]Error:[/red bold] during first agent run: "
@@ -86,6 +87,8 @@ class Repl:
                     on_kill=self._print_killed_notice
                 ):
                     result = self.root_agent.process(line)
+                if self._root_turn_was_stopped():
+                    continue
                 result = strip_thinking_content(result)
                 self._print_assistant_response(result)
             except ContextResetException as e:
@@ -127,6 +130,13 @@ class Repl:
                 user_console.print("\nexiting...")
                 user_console.flush()
                 sys.exit(0)
+
+    def _root_turn_was_stopped(self) -> bool:
+        """Return True only when the root agent reports a stopped turn."""
+        accessor = getattr(self.root_agent, "_last_turn_was_stopped", None)
+        if not callable(accessor):
+            return False
+        return accessor() is True
 
     def _print_killed_notice(self, killed: list) -> None:
         """Print the Ctrl+C kill notice (one line, tool names included)."""

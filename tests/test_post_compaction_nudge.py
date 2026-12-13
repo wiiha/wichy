@@ -65,7 +65,7 @@ def _mock_agent(messages, **kwargs):
     mock_context = MagicMock()
     mock_context.return_value = messages
     mock_context.context = messages
-    mock_context.__len__ = MagicMock(return_value=len(messages))
+    mock_context.__len__ = MagicMock(side_effect=lambda: len(messages))
     mock_context.append = Mock(side_effect=lambda entry: messages.append(entry))
     mock_context.add = MagicMock()
     mock_context.add_log = MagicMock()
@@ -262,16 +262,18 @@ class TestNudgeDueLifecycle:
         agent, _ = _mock_agent(messages, auto_compact_threshold=1000)
         response = _turn_response("Answer.", 2000)
         captured = []
+        original_append = agent.context.append
 
-        def fake_handle_tools(tools, resp):
-            captured.append(agent._nudge_due)
-            return False
+        def capture_append(entry):
+            if entry.get("role") == "assistant":
+                captured.append(agent._nudge_due)
+            return original_append(entry)
 
         agent._llm_invoker_factory = fake_invoker_factory([response])
 
         with (
             patch.object(agent, "_auto_compact_context"),
-            patch.object(agent, "handle_tools", side_effect=fake_handle_tools),
+            patch.object(agent.context, "append", side_effect=capture_append),
         ):
             agent.process("Hello")
 
@@ -400,7 +402,7 @@ class TestAbortPath:
         _own_dir(monkeypatch, tmp_path, f"abort-path-{uuid.uuid4().hex}")
         agent = _real_agent(monkeypatch, auto_compact_threshold=1)
         agent._llm_invoker_factory = fake_invoker_factory(
-            [_turn_response("Answer.", 2000)]
+            [_turn_response("Answer.", 2000, tool_calls=[_tool_call()])]
         )
 
         with (
