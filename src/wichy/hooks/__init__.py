@@ -39,7 +39,7 @@ from wichy.console import user_console
 from wichy.hooks.context import HookContext
 
 # Context access
-from wichy.hooks.context_access import context_add, set_active_context
+from wichy.hooks.context_access import context_add, context_log, set_active_context
 
 # Decorators (main user-facing API)
 from wichy.hooks.decorators import (
@@ -147,6 +147,7 @@ __all__ = [
     "print",
     # Context access
     "context_add",
+    "context_log",
     "set_active_context",
     # Default hook template
     "DEFAULT_HOOKS_TEMPLATE",

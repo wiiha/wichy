@@ -43,10 +43,8 @@ Slash Command Hooks (custom commands and observers):
       Available functions:
           context_add(role, content) - Inject a message into the active conversation context.
               Typically used in @session_start to seed project instructions or reminders.
+          context_log(event, data) - Append a non-message log entry to the active context file.
 """
-
-from datetime import datetime
-from pathlib import Path
 
 from wichy.hooks import (
     # Tool hooks
@@ -58,7 +56,7 @@ from wichy.hooks import (
     # Slash command hooks
     slash_command, pre_slash_command, post_slash_command,
     # Context access
-    context_add,
+    context_add, context_log,
     # Types
     HookResult, HookContext, print
 )
@@ -133,23 +131,17 @@ from wichy.hooks import (
 
 # @pre_slash_command()
 # def log_slash_command(ctx: HookContext) -> HookResult:
-#     """Append every received slash command to the local log."""
-#     log_file = Path.cwd() / ".wichy" / "slash_commands.log"
-#     log_file.parent.mkdir(parents=True, exist_ok=True)
-#     with log_file.open("a", encoding="utf-8") as log:
-#         log.write(f"{datetime.now().isoformat()} {ctx.event_data[\'line\']}\\n")
+#     """Record every received slash command in the active context."""
+#     context_log("slash_command_received", {"line": ctx.event_data["line"]})
 #     return HookResult.approve()
 
 # @post_slash_command(priority=90)
 # def log_slash_command_result(ctx: HookContext) -> HookResult:
-#     """Append every slash command result to the local log."""
-#     log_file = Path.cwd() / ".wichy" / "slash_commands.log"
-#     log_file.parent.mkdir(parents=True, exist_ok=True)
-#     with log_file.open("a", encoding="utf-8") as log:
-#         log.write(
-#             f"{datetime.now().isoformat()} {ctx.event_data[\'command\']} "
-#             f"result={ctx.output!r}\\n"
-#         )
+#     """Record every slash command result in the active context."""
+#     context_log(
+#         "slash_command_result",
+#         {"command": ctx.event_data["command"], "result": repr(ctx.output)},
+#     )
 #     return HookResult.approve()
 
 # =============================================================================
@@ -160,6 +152,12 @@ from wichy.hooks import (
 # def on_session_start(ctx: HookContext) -> HookResult:
 #     """Log when a wichy session starts."""
 #     print(f"[green]Session started in: {ctx.working_directory}[/green]")
+#     return HookResult.approve()
+
+# @session_start
+# def log_session_start(ctx: HookContext) -> HookResult:
+#     """Record session startup in the active context."""
+#     context_log("session_started", {"directory": str(ctx.working_directory)})
 #     return HookResult.approve()
 
 # @context_compact_pre

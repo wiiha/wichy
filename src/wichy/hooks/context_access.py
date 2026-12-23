@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from wichy.console import user_console
 
@@ -36,4 +37,16 @@ def context_add(role: str, content: str) -> bool:
         )
         return False
     _active_context.add(role=role, content=content)
+    return True
+
+
+def context_log(event: str, data: Mapping[str, Any] | None = None) -> bool:
+    """Append a named event to the active context file without adding a model message."""
+    if _active_context is None:
+        user_console.print(
+            "[yellow]Warning: context_log() called but no active context is set. "
+            "Event not logged.[/yellow]"
+        )
+        return False
+    _active_context.add_log({"event": event, **dict(data or {})})
     return True
