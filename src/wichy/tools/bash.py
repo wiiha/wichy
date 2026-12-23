@@ -9,6 +9,7 @@ from pydantic import Field
 
 from wichy.helpers.string import truncate_to_len
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 from wichy.tools.human_verification import require_human_verification
 
@@ -269,6 +270,7 @@ class BashParameters(ParametersModel):
 class BashTool(BaseTool):
     name = "bash"
     description = "Execute an arbitrary command using subprocess, imagine it being bash. Calls to this tool will be audited before execution."
+    codemode = CodeModeAccess.YES
     enable_result_offload = True
     parameters_model = BashParameters
     description_long = """

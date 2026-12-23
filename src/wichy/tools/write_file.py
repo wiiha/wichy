@@ -4,6 +4,7 @@ from pydantic import Field
 
 from wichy.helpers.string import truncate_to_len
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 from wichy.tools.file_safety import atomic_write, file_lock
 
@@ -22,6 +23,7 @@ class WriteFileParameters(ParametersModel):
 class WriteFileTool(BaseTool):
     name = "write_file"
     description = "Write content to file at path. This will always overwrite the current content of a file. Hence, a file update needs to contain the full new version of the content."
+    codemode = CodeModeAccess.YES
     parameters_model = WriteFileParameters
     description_long = """Writes a file to the local filesystem.
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.notes.agent_tools import (
     _read_slug,
     normalize_style,
@@ -66,6 +67,7 @@ class ReadNoteTool(BaseTool):
         "author, last writer and raw data object instead. Pass slug='<note "
         "name>' to read another note; omit it to read the pinned note."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = ReadNoteParams
     needs_verification_in_api: bool = False
 

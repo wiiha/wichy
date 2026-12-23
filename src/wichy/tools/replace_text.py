@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error_with_context
 from wichy.tools.file_safety import atomic_write, file_lock
 
@@ -50,6 +51,7 @@ class ReplaceTextParameters(ParametersModel):
 class ReplaceTextTool(BaseTool):
     name = "replace_text"
     description = "Replace exact text content in a file"
+    codemode = CodeModeAccess.YES
     description_long = """
 - Replace specific text by providing the exact old content and new content
 - Simpler than unified diff patches - just specify what to find and what to replace it with

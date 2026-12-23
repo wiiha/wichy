@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error_with_context
 from wichy.tools.file_safety import atomic_write, file_lock
 
@@ -45,6 +46,7 @@ class InsertLinesParameters(ParametersModel):
 class InsertLinesTool(BaseTool):
     name = "insert_lines"
     description = "Insert content into a file at a specific line offset"
+    codemode = CodeModeAccess.YES
     description_long = """
 - Insert content into a file after a specific line number
 - Use offset parameter to specify where to insert (1-indexed line numbers)

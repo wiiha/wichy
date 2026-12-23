@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.notes import get_scratchpad_slug
 from wichy.tools.notes.blocks import (
     FORMAT_MARKDOWN,
@@ -752,6 +753,7 @@ class ReadBlocksTool(BaseTool):
         "slug='<note name>' to read another note; omit it to read the pinned "
         "note."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = ReadBlocksParams
     needs_verification_in_api = False
 
@@ -830,6 +832,7 @@ class WriteBlockTool(BaseTool):
         "new content as plain text -- not JSON. Use this to edit a block you have "
         "already read."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = WriteBlockParams
     needs_verification_in_api = False
 
@@ -931,6 +934,7 @@ class ChangeBlockTypeTool(BaseTool):
         "paragraph becoming a list becomes a one-item list, and a "
         "multi-line block becoming a checklist becomes one item per line."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = ChangeBlockTypeParams
     needs_verification_in_api = False
 
@@ -1046,6 +1050,7 @@ class InsertBlockTool(BaseTool):
         "text. Give after_block_id to place it after a specific block, or omit "
         "it to add the block at the end. Returns the new block's id."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = InsertBlockParams
     needs_verification_in_api = False
 
@@ -1147,6 +1152,7 @@ class DeleteBlockTool(BaseTool):
         "Delete one block from the pinned note by its id. "
         "Read the document first to get the id."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = DeleteBlockParams
     needs_verification_in_api = False
 
@@ -1221,6 +1227,7 @@ class MoveBlockTool(BaseTool):
         "Move one block to a different position in the pinned note. "
         "Leave after_block_id empty to move it to the end."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = MoveBlockParams
     needs_verification_in_api = False
 
@@ -1306,6 +1313,7 @@ class GetBlockTool(BaseTool):
         "prefer read_note. Pass slug='<note name>' to read another note; "
         "omit it to read the pinned note."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = GetBlockParams
     needs_verification_in_api = False
 
@@ -1354,6 +1362,7 @@ class FindBlockIdsTool(BaseTool):
         "when you do not know its id. Pass slug='<note name>' to read another "
         "note; omit it to read the pinned note."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = FindBlocksParams
     needs_verification_in_api = False
 
@@ -1411,6 +1420,7 @@ class ReadRevisionsTool(BaseTool):
         "slug='<note name>' to read another note; omit it to read the pinned "
         "note."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = ReadRevisionsParams
     needs_verification_in_api = False
 
@@ -1517,6 +1527,7 @@ class AnswerQuestionTool(BaseTool):
         "question text the user typed is left exactly as it is. Read the "
         "document first to get the block id."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = AnswerQuestionParams
     needs_verification_in_api = False
 
@@ -1618,6 +1629,7 @@ class ListNotesTool(BaseTool):
         "and its format. Use this to find the name to pass as the slug of a "
         "read tool, or to see what notes exist at all."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = ListNotesParams
     needs_verification_in_api: bool = False
 

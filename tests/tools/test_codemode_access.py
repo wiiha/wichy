@@ -331,7 +331,7 @@ def test_native_tool_access_split():
     # spot-check the access split (do not assert every class)
 
     assert ReadFileTool.codemode is CodeModeAccess.YES
-    assert BashTool.codemode is CodeModeAccess.NO
+    assert BashTool.codemode is CodeModeAccess.YES
 
 
 def test_final_tools_scope_restores():

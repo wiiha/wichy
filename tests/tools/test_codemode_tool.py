@@ -300,7 +300,7 @@ def test_unknown_tool_call_rejects_and_named_identifier_is_not_callable():
 
 
 def test_enabled_native_tools_are_script_callable():
-    """Tier-1/2 native tools are YES; note/write/exec tools stay NO or absent."""
+    """Representative native tools follow the approved Code Mode policy."""
 
     tools = {t.name: t for t in ToolManager().instantiate_all()}
     enabled = {
@@ -318,7 +318,13 @@ def test_enabled_native_tools_are_script_callable():
     }
     for name in enabled:
         assert tools[name].codemode is CodeModeAccess.YES, name
-    for name in ("bash", "write_file", "read_note", "task", "ask_user_question"):
+    for name in (
+        "query_result",
+        "task",
+        "ask_user_question",
+        "browser_raw",
+        "execute_skill_script",
+    ):
         assert tools[name].codemode is CodeModeAccess.NO, name
 
 

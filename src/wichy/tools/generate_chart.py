@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 
 
@@ -71,6 +72,7 @@ class GenerateChartTool(BaseTool):
         "The data_source can be a DuckDB table name or a SQL SELECT query. "
         "Config field values are column names from the data source."
     )
+    codemode = CodeModeAccess.YES
     parameters_model = GenerateChartParameters
     needs_verification_in_api: bool = False
 

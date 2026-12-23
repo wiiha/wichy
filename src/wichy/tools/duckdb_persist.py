@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.duckdb_manager import DuckDBManager
 
 
@@ -30,6 +31,7 @@ class DuckDBPersistTool(BaseTool):
 - File extension should be .duckdb or .db
 - Does not close the current session
 """
+    codemode = CodeModeAccess.YES
     parameters_model = DuckDBPersistParameters
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
@@ -60,6 +62,7 @@ class DuckDBLoadDBTool(BaseTool):
 - Use after duckdb_persist to restore analysis state
 - File extension should be .duckdb or .db
 """
+    codemode = CodeModeAccess.YES
     parameters_model = DuckDBLoadDBParameters
 
     def execute(self, *args: Any, **kwargs: Any) -> str:

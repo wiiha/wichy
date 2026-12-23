@@ -5,6 +5,7 @@ from typing import Any, Optional
 from pydantic import Field
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.duckdb_manager import DuckDBManager
 
 
@@ -46,6 +47,7 @@ class DuckDBLoadTool(BaseTool):
 - Use duckdb_query to run SQL queries on loaded tables
 - Example: Load "sales_data.csv" creates table "sales_data"
 """
+    codemode = CodeModeAccess.YES
     parameters_model = DuckDBLoadParameters
 
     def execute(self, *args: Any, **kwargs: Any) -> str:

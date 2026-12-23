@@ -9,6 +9,7 @@ from pydantic import Field
 
 from wichy.config import settings
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error, format_error_with_context
 
 # --- Module-level helpers ---
@@ -36,6 +37,7 @@ class CreateGraphParameters(ParametersModel):
 
 
 class CreateGraphTool(BaseTool):
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
     name = "create_graph"
     description = "Create a new graph from text definition"
@@ -188,6 +190,7 @@ class ReadGraphParameters(ParametersModel):
 
 
 class ReadGraphTool(BaseTool):
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
     name = "read_graph"
     description = "Read a saved graph JSON file"
@@ -290,6 +293,7 @@ class ListGraphsParameters(ParametersModel):
 
 
 class ListGraphsTool(BaseTool):
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
     name = "list_graphs"
     description = "List all saved graph files"

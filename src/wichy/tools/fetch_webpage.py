@@ -180,6 +180,7 @@ class NavigateTool(BaseTool):
     name = "browser_navigate"
     description = "Navigate the browser to a URL."
     parameters_model = NavigateParameters
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
         """
@@ -219,6 +220,7 @@ class BrowserStatusTool(BaseTool):
     description = "Get the current status of the browser, including the current URL and page title."
     parameters_model = BrowserStatusParameters
     needs_verification_in_api: bool = False
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
         """
@@ -257,6 +259,7 @@ class BrowserPageInfoTool(BaseTool):
     description = "Get information about the current page. Use detail='quick' for URL/title only, or detail='full' for structured page insight including headings, links, buttons, inputs, and tables. Use this to understand what's on the page before taking actions."
     parameters_model = BrowserPageInfoParameters
     needs_verification_in_api: bool = False
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
         """
@@ -310,6 +313,7 @@ class ScreenshotTool(BaseTool):
     description = "Take a screenshot of the current browser page and save it to a file."
     parameters_model = ScreenshotParameters
     needs_verification_in_api: bool = False
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
         """
@@ -511,6 +515,7 @@ class BrowserActTool(BaseTool):
     name = "browser_act"
     description = "Perform browser actions declaratively. Use action='click' to click elements by text, action='fill' to fill form inputs by name/placeholder/id, or action='wait' to wait for elements to appear. Auto-waits for elements to be visible before acting."
     parameters_model = BrowserActParameters
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
         """

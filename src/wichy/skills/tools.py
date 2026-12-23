@@ -11,6 +11,7 @@ from wichy.console import user_console
 from wichy.skills.registry import SkillRegistry
 from wichy.tools import kill_registry
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.errors import format_error
 from wichy.tools.human_verification import in_pipeline_mode, prompt_session
 
@@ -27,6 +28,7 @@ class ListSkillsParameters(ParametersModel):
 class SkillDiscoveryTool(BaseTool):
     """List all available skills with brief descriptions."""
 
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
 
     name = "list_skills"
@@ -71,6 +73,7 @@ class SearchSkillsParameters(ParametersModel):
 class SkillSearchTool(BaseTool):
     """Search skills by keyword."""
 
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
 
     name = "search_skills"
@@ -115,6 +118,7 @@ class GetSkillInfoParameters(ParametersModel):
 class SkillInfoTool(BaseTool):
     """Get full details about a skill including its markdown content and scripts."""
 
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
 
     name = "activate_skill"
@@ -276,6 +280,7 @@ class ReadSkillFileParameters(ParametersModel):
 class SkillFileTool(BaseTool):
     """Read a file from a skill's references/ or assets/ directory."""
 
+    codemode = CodeModeAccess.YES
     needs_verification_in_api: bool = False
 
     name = "read_skill_file"
