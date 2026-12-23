@@ -6,23 +6,35 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+import pytest
+
 from wichy.agent.core import AgentCore
 from wichy.llm_backend import called_tool, function
 from wichy.mcp_host.tool_proxy import MCPToolProxy
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.bash import BashTool
 from wichy.tools.codemode.access import (
     CodeModeAccess,
+    CodeModePolicy,
+    build_scope,
+    current_scope,
     final_tools_scope,
+    get_final_tools,
     has_usable_codemode,
     is_direct_exposed,
+    is_script_admitted,
     restore_final_tools,
     script_table,
     server_execution_active,
     server_execution_scope,
     set_final_tools,
 )
+from wichy.tools.codemode.config import CodemodeConfig
+from wichy.tools.codemode.discovery import build_script_catalog, compose_description
 from wichy.tools.codemode.tool import CodeModeTool
+from wichy.tools.execution import child_scope, require_same_tools
 from wichy.tools.helpers import get_tool_definitions
+from wichy.tools.read_file import ReadFileTool
 
 
 class _Params(ParametersModel):
@@ -111,6 +123,15 @@ class _AccessAgent(AgentCore):
     def _log_dict(self, data) -> None:
         pass
 
+    def _execution_scope(self, tools):
+        scope = child_scope(
+            current_scope(),
+            tools,
+            policy=getattr(self, "_tool_policy", None),
+            model=self.model_str,
+        )
+        return require_same_tools(scope, self.tools)
+
 
 def _tool_call(name, call_id, **args):
     return called_tool(
@@ -126,12 +147,24 @@ def test_only_definition_follows_provider_context():
     provider = _Provider()
 
     with_provider = [
-        d["function"]["name"] for d in get_tool_definitions([only, provider])
+        d["function"]["name"]
+        for d in get_tool_definitions(
+            [only, provider], build_scope([only, provider], provider_present=True)
+        )
     ]
-    without_provider = [d["function"]["name"] for d in get_tool_definitions([only])]
+    without_provider = [
+        d["function"]["name"]
+        for d in get_tool_definitions(
+            [only], build_scope([only], provider_present=False)
+        )
+    ]
+    failing = _Provider(available=False)
     failing_provider = [
         d["function"]["name"]
-        for d in get_tool_definitions([only, _Provider(available=False)])
+        for d in get_tool_definitions(
+            [only, failing],
+            build_scope([only, failing], provider_present=False),
+        )
     ]
 
     assert only.name not in with_provider
@@ -148,31 +181,35 @@ def test_unavailable_provider_does_not_count_as_usable():
 
 def test_only_direct_dispatch_follows_provider_context():
     """One ONLY instance: rejected with a provider, executed without one."""
+
     only = _MatrixTool("only_direct", CodeModeAccess.ONLY)
     agent = _AccessAgent()
 
-    # No usable provider: the direct fallback executes the same instance.
+    # Construction snapshot false: the direct fallback executes the instance.
+    agent.tools = [only]
+    agent._tool_policy = CodeModePolicy(False)
     result, multimodal = agent._tool_call([only], _tool_call(only.name, "c1"))
     assert only.called is True
     assert result["content"] == only.name
     assert multimodal is None
 
-    # Passing provider: the same instance is hidden and rejected.
+    # Construction snapshot true: the same instance is hidden and rejected,
+    # regardless of the provider's current runtime availability.
     only.called = False
-    result, multimodal = agent._tool_call(
-        [only, _Provider()], _tool_call(only.name, "c2")
-    )
+    provider = _Provider()
+    agent.tools = [only, provider]
+    agent._tool_policy = CodeModePolicy(True)
+    result, multimodal = agent._tool_call([only, provider], _tool_call(only.name, "c2"))
     assert only.called is False
     assert 'There is no tool called "only_direct"' in result["content"]
     assert multimodal is None
 
-    # Availability-failing provider: fallback applies again.
     only.called = False
-    result, multimodal = agent._tool_call(
-        [only, _Provider(available=False)], _tool_call(only.name, "c3")
-    )
-    assert only.called is True
-    assert result["content"] == only.name
+    unavailable_provider = _Provider(available=False)
+    agent.tools = [only, unavailable_provider]
+    result, multimodal = agent._tool_call(agent.tools, _tool_call(only.name, "c3"))
+    assert only.called is False
+    assert "There is no tool called" in result["content"]
 
 
 def test_exposure_matrix_all_five_rows():
@@ -210,6 +247,27 @@ def test_script_table_server_execution_excludes_only():
     assert script_table(tools, server_execution=True) == [yes]
 
 
+def test_script_admission_matches_script_table_and_discovery():
+
+    yes = _MatrixTool("admit_yes", CodeModeAccess.YES)
+    only = _MatrixTool("admit_only", CodeModeAccess.ONLY)
+    no = _MatrixTool("admit_no", CodeModeAccess.NO)
+    task = _MatrixTool("task", CodeModeAccess.YES)
+    task_agent = _MatrixTool("admit_task_agent", CodeModeAccess.YES)
+    task_agent.is_task_agent_tool = True
+    provider = _MatrixTool("admit_provider", CodeModeAccess.YES)
+    provider.provides_codemode = True
+    tools = [yes, only, no, task, task_agent, provider]
+
+    for server_execution in (False, True):
+        admitted = [t for t in tools if is_script_admitted(t, server_execution)]
+        assert admitted == script_table(tools, server_execution=server_execution)
+        entries = build_script_catalog(tools, server_execution=server_execution)
+        assert sorted(t.name for t in admitted) == sorted(
+            e.original_name for e in entries
+        )
+
+
 def test_only_present_in_script_table():
     only = _MatrixTool("only_script", CodeModeAccess.ONLY)
     yes = _MatrixTool("yes_script", CodeModeAccess.YES)
@@ -229,7 +287,6 @@ def test_only_present_in_script_table():
 
 
 def test_thread_local_restored():
-    from wichy.tools.codemode.access import get_final_tools
 
     tool = _MatrixTool("tl1", CodeModeAccess.NO)
 
@@ -241,7 +298,6 @@ def test_thread_local_restored():
 
 
 def test_thread_local_no_leak_across_batches():
-    from wichy.tools.codemode.access import get_final_tools
 
     seen = {}
 
@@ -273,15 +329,12 @@ def test_mcp_proxy_default_only():
 
 def test_native_tool_access_split():
     # spot-check the access split (do not assert every class)
-    from wichy.tools.read_file import ReadFileTool
-    from wichy.tools.bash import BashTool
 
     assert ReadFileTool.codemode is CodeModeAccess.YES
     assert BashTool.codemode is CodeModeAccess.NO
 
 
 def test_final_tools_scope_restores():
-    from wichy.tools.codemode.access import get_final_tools
 
     assert get_final_tools() is None
     with final_tools_scope([object()]):
@@ -290,7 +343,6 @@ def test_final_tools_scope_restores():
 
 
 def test_final_tools_scope_nested():
-    from wichy.tools.codemode.access import get_final_tools
 
     outer = [object()]
     inner = [object()]
@@ -311,11 +363,13 @@ def test_shared_proxy_attributes_unchanged_across_scopes():
 
     with final_tools_scope([provider, only, proxy]):
         with_provider = [
-            d["function"]["name"] for d in get_tool_definitions([provider, only, proxy])
+            d["function"]["name"]
+            for d in get_tool_definitions([provider, only, proxy], current_scope())
         ]
     with final_tools_scope([only, proxy]):
         without_provider = [
-            d["function"]["name"] for d in get_tool_definitions([only, proxy])
+            d["function"]["name"]
+            for d in get_tool_definitions([only, proxy], current_scope())
         ]
 
     assert only.name not in with_provider
@@ -326,9 +380,10 @@ def test_shared_proxy_attributes_unchanged_across_scopes():
 
     def worker(label, tools):
         with final_tools_scope(tools):
+            scope = current_scope()
             results[label] = (
-                [d["function"]["name"] for d in get_tool_definitions(tools)],
-                [t.name for t in script_table(tools, server_execution_active())],
+                [d["function"]["name"] for d in get_tool_definitions(tools, scope)],
+                [t.name for t in script_table(scope, server_execution_active())],
             )
 
     with ThreadPoolExecutor(max_workers=2) as ex:
@@ -345,7 +400,6 @@ def test_shared_proxy_attributes_unchanged_across_scopes():
 
 
 def test_server_script_table_excludes_only_tools():
-    from wichy.tools.codemode.config import CodemodeConfig
 
     yes = _MatrixTool("srv_yes", CodeModeAccess.YES)
     only = _MatrixTool("srv_only", CodeModeAccess.ONLY)
@@ -360,3 +414,83 @@ def test_server_script_table_excludes_only_tools():
             assert set(CodeModeTool()._script_table()) == {yes, only}
     finally:
         restore_final_tools(previous)
+
+
+def test_missing_scope_is_distinct_from_explicit_empty_scope():
+
+    assert get_final_tools() is None
+    prev = set_final_tools([])
+    try:
+        assert get_final_tools() == []
+        with server_execution_scope():
+            assert get_final_tools() == []
+    finally:
+        restore_final_tools(prev)
+    assert get_final_tools() is None
+
+
+def test_nested_server_scope_restores_both_scope_and_flag_with_tokens():
+
+    prev = set_final_tools([_MatrixTool("tok", CodeModeAccess.ONLY)])
+    try:
+        with server_execution_scope():
+            assert server_execution_active() is True
+            assert get_final_tools() is not None
+            with server_execution_scope():
+                assert server_execution_active() is True
+            assert server_execution_active() is True
+        assert server_execution_active() is False
+        assert get_final_tools() is not None
+    finally:
+        restore_final_tools(prev)
+
+
+def test_direct_definitions_preserve_order_and_snapshot_exposure():
+    a = _MatrixTool("order_a", CodeModeAccess.NO)
+    only = _MatrixTool("order_only", CodeModeAccess.ONLY)
+    yes = _MatrixTool("order_yes", CodeModeAccess.YES)
+    provider = _Provider()
+    scope = build_scope([a, only, yes, provider], provider_present=True)
+    names = [d["function"]["name"] for d in get_tool_definitions(scope.tools, scope)]
+    assert names == ["order_a", "order_yes", "access_provider"]
+
+
+def test_server_description_is_yes_only_even_with_only_in_scope():
+
+    provider = _Provider()
+    yes = _MatrixTool("desc_yes", CodeModeAccess.YES)
+    only = _MatrixTool("desc_only", CodeModeAccess.ONLY)
+    scope = build_scope(
+        [yes, only, provider], provider_present=True, server_execution=True
+    )
+    desc = compose_description(provider, scope.tools, scope).description
+    assert "desc_yes" in desc
+    assert "desc_only" not in desc
+    assert "This server surface exposes YES tools only." in desc
+    assert "Script tool catalog (1 tool):" in desc
+
+
+def test_get_tool_definitions_without_scope_is_allow_all_and_stable():
+    only = _MatrixTool("snap_only", CodeModeAccess.ONLY)
+    provider = _Provider()
+    before = [d["function"]["name"] for d in get_tool_definitions([only, provider])]
+    assert before == ["snap_only", "access_provider"]
+    provider.is_available = lambda: False
+    after = [d["function"]["name"] for d in get_tool_definitions([only, provider])]
+    assert after == before
+    assert [d["function"]["name"] for d in get_tool_definitions([only])] == [
+        "snap_only"
+    ]
+
+
+def test_get_tool_definitions_rejects_mismatched_explicit_scope():
+    only = _MatrixTool("mismatch_only", CodeModeAccess.ONLY)
+    provider = _Provider()
+    scope = build_scope([only], provider_present=False)
+    with pytest.raises(ValueError):
+        get_tool_definitions([only, provider], scope)
+    same_shape = build_scope(
+        [_MatrixTool("mismatch_only", CodeModeAccess.ONLY)], provider_present=False
+    )
+    with pytest.raises(ValueError):
+        get_tool_definitions([only], same_shape)

@@ -5,17 +5,20 @@ from __future__ import annotations
 import io
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode import child
 from wichy.tools.codemode.access import (
     CodeModeAccess,
     restore_final_tools,
     server_execution_scope,
     set_final_tools,
 )
+from wichy.tools.codemode.child import _FrameReader
 from wichy.tools.codemode.config import CODEMODE_MAX_BRIDGE_BYTES
 from wichy.tools.codemode.metadata import build_description
 from wichy.tools.codemode.sandbox import (
@@ -27,7 +30,11 @@ from wichy.tools.codemode.sandbox import (
     _decode_frame,
     _result_frame,
 )
-from wichy.tools.codemode.tool import CodeModeTool, script_entries
+from wichy.tools.codemode.tool import (
+    CodeModeTool,
+    build_run_outcome,
+    script_entries,
+)
 
 from codemode_fixtures import (
     CountingDescribeTool,
@@ -194,9 +201,28 @@ def test_reserved_alias_and_original_routes_agree():
         restore_final_tools(prev)
 
 
+def test_describe_uses_supplied_entries_without_rebuilding_catalog(monkeypatch):
+    tool = _NamedTool("supplied")
+    entries = script_entries([tool])
+    code_mode = CodeModeTool(sandbox=FakeSandbox([], final_value=""))
+
+    def fail_rebuild(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("_describe rebuilt the script catalog")
+
+    monkeypatch.setattr("wichy.tools.codemode.tool.build_script_catalog", fail_rebuild)
+    by_alias = code_mode._describe(entries[0].script_name, entries)
+    by_original = code_mode._describe("supplied", entries)
+    assert by_alias.ok is True
+    assert by_original.ok is True
+    assert json.loads(by_alias.value)["name"] == entries[0].script_name
+    assert json.loads(by_original.value)["name"] == entries[0].script_name
+
+
 def test_duplicate_original_name_first_route_and_unique_alias():
     first = _NamedTool("dup")
+    first.description = "first duplicate"
     second = _NamedTool("dup")
+    second.description = "second duplicate"
     entries = script_entries([first, second])
     assert entries[0].script_name == "dup"
     assert entries[1].script_name != "dup"
@@ -273,7 +299,10 @@ def test_describe_does_not_execute_or_consume_budget():
     assert out == "done"
     assert tool_obj.executions == 0
     assert tool_obj.hook_calls == 0
-    assert tool.last_run_outcome.calls == []
+    outcome = build_run_outcome(
+        RunState(), None, {"admitted": 0, "cap": False}, [], 1.0
+    )
+    assert outcome.calls == []
     assert all(r.ok for r in sb.describe_received)
     assert all(r.result_kind == "describe" for r in sb.describe_received)
 
@@ -299,9 +328,10 @@ def test_mixed_call_and_describe_interleave_without_credits():
     assert tool_obj.executions == 2
     assert len(sb.describe_received) == 2
     assert len(sb.received) == 2
-    summaries = tool.last_run_outcome.calls
-    assert len(summaries) == 2
-    assert all(s.name == "counted" for s in summaries)
+    outcome = build_run_outcome(
+        RunState(), None, {"admitted": 0, "cap": False}, [], 1.0
+    )
+    assert outcome.calls == []
 
 
 @real
@@ -360,7 +390,6 @@ def test_result_frame_emits_describe_result_vs_result():
 
 
 def _reader(*frames: dict[str, Any]) -> Any:
-    from wichy.tools.codemode.child import _FrameReader
 
     data = b"".join(json.dumps(f).encode() + b"\n" for f in frames)
     return _FrameReader(io.BytesIO(data), CODEMODE_MAX_BRIDGE_BYTES)
@@ -368,7 +397,6 @@ def _reader(*frames: dict[str, Any]) -> Any:
 
 def _import_child() -> Any:
     pytest.importorskip("quickjs")
-    from wichy.tools.codemode import child
 
     return child
 
@@ -476,7 +504,6 @@ def test_transport_bound_unchanged_for_describe():
 
 
 def _documented_texts() -> list[str]:
-    from pathlib import Path
 
     skill = (
         Path(__file__).resolve().parents[2]

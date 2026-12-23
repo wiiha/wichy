@@ -14,6 +14,8 @@ An inner-call-only kill is contained inside the task agent: the inner
 call gets a kill-string result and the agent loop continues.
 """
 
+import json
+import os
 import threading
 import time
 from typing import Optional
@@ -23,6 +25,9 @@ import pytest
 
 import wichy.tools.kill_registry as kill_registry
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
+from wichy.tools.codemode.config import CodemodeConfig
+from wichy.tools.codemode.sandbox import QuickJsSandbox
 from wichy.tools.kill_registry import (
     _reset_for_tests,
     finish_call,
@@ -38,6 +43,7 @@ from wichy.tools.task.base import (
     TaskAgent,
     TaskAgentDefinitionBase,
 )
+from wichy.tools.task_tool import TaskAgentTool
 
 
 @pytest.fixture(autouse=True)
@@ -101,7 +107,6 @@ def _llm_response(tool_calls=None, content="thinking..."):
 
 def _tool_call_item(call_id: str = "call-inner-1", name: str = "slowtool"):
     """Build a called_tool mock for one inner tool call."""
-    import json
 
     item = MagicMock()
     item.id = call_id
@@ -300,7 +305,6 @@ class TestRealTaskToolPath:
     """
 
     def test_kill_via_validate_and_execute_swaps_for_kill_string(self):
-        from wichy.tools.task_tool import TaskAgentTool
 
         # The spawned agent gets ONLY our inner tool (the real tool
         # list pulls every registered tool, which would need a full
@@ -463,3 +467,229 @@ class TestKillDuringLLMRound:
         assert (
             result["res"] == _TASK_KILLED_RESULT
         ), "final-round content must not be returned after a kill"
+
+
+class TestCooperativeStopVersusForceKillDuringCodeMode:
+    """Cooperative stop waits for active Code Mode; force kill cancels the task."""
+
+    def _agent_with_blocking_codemode(self, started, release):
+
+        class BlockingCodeMode(BaseTool):
+            name = "codemode"
+            description = "blocking codemode provider"
+            parameters_model = SlowParams
+            provides_codemode = True
+
+            @classmethod
+            def is_available(cls):
+                return True
+
+            def execute(self, **kwargs):
+                started.set()
+                while not release.is_set():
+                    time.sleep(0.01)
+                return "codemode done"
+
+        definition = TaskAgentDefinitionBase(
+            name="cm-blocking",
+            description="blocking codemode",
+            system_prompt="You are a test agent.",
+            enable_codemode=True,
+        )
+        cfg = CodemodeConfig(True, 120.0, 200000)
+        with (
+            patch("wichy.tools.codemode.config.load", return_value=cfg),
+            patch("wichy.tools.codemode.tool.load_codemode_config", return_value=cfg),
+            patch("wichy.tools.codemode.tool.CodeModeTool", BlockingCodeMode),
+        ):
+            return TaskAgent(
+                agent_definition=definition,
+                prompt="Run codemode.",
+                model="test/model",
+                all_tools_not_instantiated=[],
+                max_turns=3,
+            )
+
+    def _run_with_blocking_call(self, agent, started, release):
+        state = {"round": 0}
+
+        def mock_llm_call(*a, **kw):
+            state["round"] += 1
+            if state["round"] == 1:
+                return _llm_response(
+                    tool_calls=[_tool_call_item("call-cm-1", "codemode")],
+                    content="run",
+                )
+            return _llm_response(tool_calls=None, content="summary after stop")
+
+        return mock_llm_call
+
+    def test_cooperative_stop_waits_for_active_codemode(self):
+        started = threading.Event()
+        release = threading.Event()
+        agent = self._agent_with_blocking_codemode(started, release)
+        result: dict = {}
+        with patch(
+            "wichy.tools.task.base.call",
+            side_effect=self._run_with_blocking_call(agent, started, release),
+        ):
+            th = threading.Thread(
+                target=lambda: result.update(res=agent.run()), daemon=True
+            )
+            th.start()
+            assert started.wait(timeout=5)
+            agent.request_stop()
+            time.sleep(0.05)
+            assert not agent._killed.is_set()
+            assert th.is_alive(), "cooperative stop must not interrupt Code Mode"
+            release.set()
+            th.join(timeout=10)
+        assert not th.is_alive()
+        assert result["res"] == "summary after stop"
+
+    def test_force_kill_during_active_codemode_cancels_task(self):
+        started = threading.Event()
+        release = threading.Event()
+        agent = self._agent_with_blocking_codemode(started, release)
+        agent_id = agent.context.custom_suffix
+        record = register("call-cm-kill", "task", {"prompt": "x"}, agent_id="root")
+        record.attach_task_agent(agent_id)
+        result: dict = {}
+        try:
+            with patch(
+                "wichy.tools.task.base.call",
+                side_effect=self._run_with_blocking_call(agent, started, release),
+            ):
+                th = threading.Thread(
+                    target=lambda: result.update(res=agent.run()), daemon=True
+                )
+                th.start()
+                assert started.wait(timeout=5)
+                assert request_kill("call-cm-kill", reason="force stop") is True
+                assert agent._killed.is_set()
+                release.set()
+                th.join(timeout=10)
+        finally:
+            finish_call("call-cm-kill")
+        assert not th.is_alive()
+        assert result["res"] == _TASK_KILLED_RESULT
+
+
+def _quickjs_available() -> bool:
+    try:
+        import quickjs  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+_real = pytest.mark.skipif(
+    os.environ.get("WICHY_CODEMODE_REAL") == "0" or not _quickjs_available(),
+    reason="real QuickJS backend disabled or unavailable",
+)
+
+
+@_real
+def test_kill_task_during_real_codemode_kills_child_and_nested_call():
+
+    started = threading.Event()
+    release = threading.Event()
+    procs: list = []
+
+    class RecordingQuickJsSandbox(QuickJsSandbox):
+        def _spawn(self, stderr):
+            proc = super()._spawn(stderr)
+            if proc is not None:
+                procs.append(proc)
+            return proc
+
+    class BlockingNestedTool(BaseTool):
+        name = "blocker"
+        description = "blocks inside real Code Mode"
+        parameters_model = SlowParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, **kwargs):
+            started.set()
+            while not release.is_set():
+                time.sleep(0.01)
+            return "released"
+
+    definition = TaskAgentDefinitionBase(
+        name="real-cm-task",
+        description="real codemode task",
+        system_prompt="You are a test agent.",
+        tools=["blocker"],
+        enable_codemode=True,
+    )
+    cfg = CodemodeConfig(True, 120.0, 200000)
+    with (
+        patch("wichy.tools.codemode.config.load", return_value=cfg),
+        patch("wichy.tools.codemode.tool.load_codemode_config", return_value=cfg),
+        patch("wichy.tools.codemode.tool.QuickJsSandbox", RecordingQuickJsSandbox),
+    ):
+        agent = TaskAgent(
+            agent_definition=definition,
+            prompt="Run codemode.",
+            model="test/model",
+            all_tools_not_instantiated=[BlockingNestedTool()],
+            max_turns=3,
+        )
+        agent_id = agent.context.custom_suffix
+        record = register("call-task-real", "task", {"prompt": "x"}, agent_id="root")
+        record.attach_task_agent(agent_id)
+        result: dict = {}
+        script = "text(await tools.blocker({})); return 'finished';"
+        item = MagicMock()
+        item.id = "call-codemode-real"
+        item.function.name = "codemode"
+        item.function.arguments = json.dumps({"code": script, "timeout": 30})
+        response = _llm_response(tool_calls=[item], content="run")
+        stop = _llm_response(tool_calls=None, content="should not be needed")
+        state = {"n": 0}
+
+        def mock_llm_call(*a, **kw):
+            state["n"] += 1
+            return response if state["n"] == 1 else stop
+
+        inner: list = []
+        proc = None
+        try:
+            with patch("wichy.tools.task.base.call", side_effect=mock_llm_call):
+                th = threading.Thread(
+                    target=lambda: result.update(res=agent.run()), daemon=True
+                )
+                th.start()
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if started.is_set() and procs and kill_registry.list_in_flight():
+                        break
+                    time.sleep(0.02)
+                assert started.is_set(), "nested tool never started in real child"
+                assert procs, "QuickJS child was never spawned"
+                proc = procs[0]
+                assert proc.poll() is None
+                inner = [
+                    r
+                    for r in kill_registry.list_in_flight()
+                    if r["tool_name"] == "blocker"
+                ]
+                assert inner and inner[0]["agent_id"] == agent_id
+                assert request_kill("call-task-real", reason="stop task") is True
+                th.join(timeout=20)
+            assert not th.is_alive(), "task agent did not exit after kill"
+            assert result["res"] == _TASK_KILLED_RESULT
+            assert agent._killed.is_set() and agent._stop_event.is_set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.02)
+            assert proc.poll() is not None, "QuickJS child survived the kill"
+            assert inner and was_killed(inner[0]["tool_call_id"])
+        finally:
+            release.set()
+            finish_call("call-task-real")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and list_in_flight():
+                time.sleep(0.02)
+    assert list_in_flight() == []

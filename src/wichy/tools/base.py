@@ -14,7 +14,7 @@ from wichy.constants import HIDE_FROM_LLM_PREFIX
 from wichy.hooks.executor import HookExecutor
 from wichy.tools import kill_registry
 from wichy.tools.codemode.access import CodeModeAccess
-from wichy.tools.codemode.metadata import filter_schema
+from wichy.tools.schema import filter_schema
 from wichy.tools.errors import format_error, format_tool_killed
 from wichy.tools.registry import ToolMeta
 
@@ -71,6 +71,14 @@ class BaseTool(ABC, metaclass=ToolMeta):
     #: of ONLY tools for a given final tool list.
     provides_codemode: bool = False
 
+    #: Explicit opt-in for execute() consuming the trusted host model as a
+    #: private ``model_str`` execution kwarg. ``None`` infers the existing
+    #: hidden native ``model_str`` parameter convention; ``False`` forbids
+    #: forwarding even when a schema happens to have such a field. MCP
+    #: proxies are never inferred as model-aware because they carry a remote
+    #: input schema, and arbitrary ``**kwargs`` acceptance is not a signal.
+    model_aware: Optional[bool] = None
+
     @classmethod
     def is_available(cls) -> bool:
         """Whether this tool is created in the current configuration."""
@@ -81,8 +89,14 @@ class BaseTool(ABC, metaclass=ToolMeta):
         """Execute the tool with given parameters."""
         pass
 
-    def to_function_definition(self) -> Dict[str, Any]:
-        """Convert tool to OpenAI/Anthropic function definition format."""
+    def to_function_definition(
+        self, description: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Convert tool to OpenAI/Anthropic function definition format.
+
+        ``description`` is an optional composed-description override. Calls
+        without it retain the instance's normal description selection.
+        """
         schema = self.parameters_model.model_json_schema()
 
         # Clean up the schema (remove title, etc.)
@@ -128,9 +142,10 @@ class BaseTool(ABC, metaclass=ToolMeta):
             # If Pydantic didn't add it, create empty list (all optional)
             schema["required"] = []
 
-        description = self.description
-        if self.description_long:
-            description = self.description_long
+        if description is None:
+            description = self.description
+            if self.description_long:
+                description = self.description_long
 
         description = description.strip()
 
@@ -142,6 +157,15 @@ class BaseTool(ABC, metaclass=ToolMeta):
                 "parameters": schema,
             },
         }
+
+    def to_scoped_function_definition(self, scope: Any) -> Dict[str, Any]:
+        """Convert tool to a function definition for an execution scope.
+
+        Generic tools ignore the scope and retain their normal definition.
+        Tools whose definition depends on the effective scope can override.
+        """
+        del scope
+        return self.to_function_definition()
 
     def _offload_input_args(self, final_args: Dict[str, Any]) -> Dict[str, Any]:
         """Choose the args saved with this tool's offloaded result.
@@ -170,6 +194,26 @@ class BaseTool(ABC, metaclass=ToolMeta):
     def metadata_input_schema(self) -> Optional[dict[str, Any]]:
         """Return the original MCP input schema, or None for native tools."""
         return None
+
+    def _accepts_private_model(self) -> bool:
+        """Whether execute() may receive the trusted host model privately.
+
+        An explicit ``model_aware`` setting wins. Otherwise only a native tool
+        (no remote input schema) whose parameters model declares ``model_str``
+        with the hidden-from-LLM marker is model-aware. A remote MCP proxy is
+        excluded by its input schema, so host-only model data can never cross
+        the remote boundary merely because the proxy accepts ``**kwargs``.
+        """
+        if self.model_aware is not None:
+            return self.model_aware
+        if self.metadata_input_schema() is not None:
+            return False
+        fields = getattr(self.parameters_model, "model_fields", {})
+        field = fields.get("model_str")
+        description = getattr(field, "description", None)
+        return isinstance(description, str) and description.startswith(
+            HIDE_FROM_LLM_PREFIX
+        )
 
     def validate_and_execute(self, **kwargs) -> str:
         """Validate parameters and execute; never lets a kill exception escape.
@@ -209,17 +253,24 @@ class BaseTool(ABC, metaclass=ToolMeta):
         tool_call_id: Optional[str] = None
         previous_record: Optional[kill_registry.KillRecord] = None
 
-        # Call id and agent id arrive as hidden kwargs (like
-        # _can_query_results) and must not reach pydantic validation.
+        # Consume host-private fields before kill-record registration, hooks,
+        # and public validation. The trusted host model is execution-only.
+        verification_granted = kwargs.pop("_verification_granted", False) is True
+        host_model = kwargs.pop("_model_str", None)
+        legacy_model = kwargs.get("model_str")
+        retained_model = host_model if host_model is not None else legacy_model
+        can_query_results = kwargs.pop("_can_query_results", True)
+
+        # Call id and agent id arrive as hidden kwargs and must not reach
+        # pydantic validation.
         tool_call_id = kwargs.pop("_tool_call_id", None) or (
             kill_registry.generate_tool_call_id()
         )
         agent_id = kwargs.pop("_agent_id", None) or (
             kill_registry.current_agent_id() or "root"
         )
-        # A Code Mode coordinator may supply an already-registered record.
-        # Reuse it instead of registering/replacing; keep the id consistent
-        # with the record so the identity-checked finish finds it.
+        # A nested execution coordinator may supply an already-registered
+        # record. Reuse it so the identity-checked finish finds the same call.
         hook_request_stop = kwargs.pop("_hook_request_stop", None)
         if not callable(hook_request_stop):
             hook_request_stop = None
@@ -229,6 +280,9 @@ class BaseTool(ABC, metaclass=ToolMeta):
         if supplied_record is not None:
             record = supplied_record
             tool_call_id = record.tool_call_id
+            # A supplied record is a nested/reused call record: it never
+            # inherits a direct-call verification grant.
+            record.verification_granted = False
         else:
             # Register before validation starts, so a kill can arrive at any
             # point of this call's life (hooks / verification included).
@@ -239,6 +293,9 @@ class BaseTool(ABC, metaclass=ToolMeta):
                 agent_id=agent_id,
                 in_task_agent_frame=self.is_task_agent_tool,
             )
+            # Only the approved direct call's own freshly registered record
+            # carries the grant. Nested records never inherit it.
+            record.verification_granted = verification_granted
         # Expose the record to execute() via a thread-local: tools like
         # task/bash attach their spawned agent/process to it so kills
         # can reach them. Saved/restored around execute() for nesting.
@@ -305,7 +362,14 @@ class BaseTool(ABC, metaclass=ToolMeta):
                     else:
                         killed = False
                         try:
-                            res = self.execute(**final_args)
+                            call_args = dict(final_args)
+                            if (
+                                retained_model is not None
+                                and self._accepts_private_model()
+                            ):
+                                call_args.pop("model_str", None)
+                                call_args["model_str"] = retained_model
+                            res = self.execute(**call_args)
                         except Exception as e:
                             # A force-kill delivers ToolKilledError here; any
                             # other exception is a genuine failure. The kill mark
@@ -407,11 +471,9 @@ class BaseTool(ABC, metaclass=ToolMeta):
                             result=res,
                             tool_name=self.name,
                             input_args=self._offload_input_args(final_args),
-                            model_str=kwargs.get("model_str"),  # May be None
+                            model_str=retained_model,
                             enable_offload=self.enable_result_offload,
-                            can_query_results=kwargs.get(
-                                "_can_query_results", True
-                            ),  # Default True if not provided
+                            can_query_results=can_query_results,
                         )
 
             except Exception as e:

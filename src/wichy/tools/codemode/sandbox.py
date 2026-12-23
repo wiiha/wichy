@@ -53,8 +53,9 @@ class Limit:
 
 @dataclass
 class Event:
-    kind: str  # "call" | "describe" | "text" | "done"
+    kind: str  # "call" | "describe" | "search" | "text" | "done"
     name: str = ""
+    options: Any = None
     args: dict[str, Any] = field(default_factory=dict)
     value: str = ""
     has_value: bool = False
@@ -302,6 +303,10 @@ class RunState:
 class Sandbox:
     """Interface. ``run`` yields events; the caller sends ``CallResult`` back."""
 
+    def preflight(self) -> Optional[str]:
+        """Check backend availability before any user script is started."""
+        return None
+
     def run(
         self, code: str, table: list[str], limits: Limit, state: RunState
     ) -> Generator[Event, Any, None]:
@@ -315,6 +320,7 @@ class Sandbox:
         state: RunState,
         on_call: Any,
         on_describe: Any = None,
+        on_search: Any = None,
     ) -> Generator[Event, Any, None]:
         """Serial adapter over ``run`` for sandboxes without a coordinator.
 
@@ -326,7 +332,18 @@ class Sandbox:
         try:
             event = next(gen)
             while event.kind != "done":
-                if event.kind == "describe":
+                if event.kind == "search":
+                    result = on_search(event) if on_search is not None else None
+                    if not isinstance(result, CallResult):
+                        result = CallResult(
+                            ok=False,
+                            error=_bridge_error("no search supplied"),
+                            result_kind="search",
+                        )
+                    result.result_kind = "search"
+                    result.call_id = event.call_id
+                    event = gen.send(result)
+                elif event.kind == "describe":
                     result = None
                     if on_describe is not None:
                         try:
@@ -390,6 +407,9 @@ class Sandbox:
 
 class NullSandbox(Sandbox):
     """Fails closed when enabled but no backend is wired."""
+
+    def preflight(self) -> Optional[str]:
+        return "sandbox_unavailable"
 
     def run(
         self, code: str, table: list[str], limits: Limit, state: RunState
@@ -520,6 +540,25 @@ def _decode_args(raw: Any) -> Optional[dict[str, Any]]:
     return args if isinstance(args, dict) else None
 
 
+def _decode_search_options(raw: Any) -> tuple[Any, bool]:
+    """Decode a search frame's options JSON text into an object or ``None``.
+
+    Returns ``(options, ok)``. Missing/null options become ``None``. A string
+    must contain a JSON object or null; any other transport value is malformed.
+    """
+    if raw is None:
+        return None, True
+    if not isinstance(raw, str):
+        return None, False
+    try:
+        decoded = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None, False
+    if decoded is None or isinstance(decoded, dict):
+        return decoded, True
+    return None, False
+
+
 def _bridge_error(message: str) -> dict[str, str]:
     return {"type": "bridge_error", "message": message}
 
@@ -568,6 +607,17 @@ def _decode_frame(
             return None, _bridge_error("describe frame missing a string id")
         if not isinstance(frame.get("name"), str):
             return None, _bridge_error("describe frame missing a string name")
+    elif ftype == "search":
+        if not isinstance(frame.get("id"), str):
+            return None, _bridge_error("search frame missing a string id")
+        if not isinstance(frame.get("query"), str):
+            return None, _bridge_error("search frame missing a string query")
+        if "options" not in frame:
+            return None, _bridge_error("search frame missing options")
+        options, options_ok = _decode_search_options(frame.get("options"))
+        if not options_ok:
+            return None, _bridge_error("search frame has invalid options")
+        frame["_options"] = options
     elif ftype == "text":
         if not isinstance(frame.get("value"), str):
             return None, _bridge_error("text frame missing a string value")
@@ -592,6 +642,16 @@ def _decode_frame(
 
 class QuickJsSandbox(Sandbox):
     """Spawns the standalone child and bridges binary UTF-8 JSON lines to it."""
+
+    def preflight(self) -> Optional[str]:
+        try:
+            import importlib.util
+
+            if importlib.util.find_spec("quickjs") is None:
+                return "sandbox_unavailable"
+        except Exception:
+            return "sandbox_unavailable"
+        return None
 
     def _spawn(self, stderr: Any) -> Optional["subprocess.Popen[Any]"]:
         try:
@@ -624,6 +684,13 @@ class QuickJsSandbox(Sandbox):
     def run(
         self, code: str, table: list[str], limits: Limit, state: RunState
     ) -> Generator[Event, Any, None]:
+        if state.is_cancelled():
+            yield Event(
+                kind="done",
+                timed_out=state.is_timed_out(),
+                cancelled=True,
+            )
+            return
         stderr = tempfile.TemporaryFile(mode="w+", errors="replace")
         proc = self._spawn(stderr)
         if proc is None:
@@ -847,7 +914,15 @@ class QuickJsSandbox(Sandbox):
         state: RunState,
         on_call: Any,
         on_describe: Any = None,
+        on_search: Any = None,
     ) -> Generator[Event, Any, None]:
+        if state.is_cancelled():
+            yield Event(
+                kind="done",
+                timed_out=state.is_timed_out(),
+                cancelled=True,
+            )
+            return
         stderr = tempfile.TemporaryFile(mode="w+", errors="replace")
         wake_r, wake_w = os.pipe()
         os.set_blocking(wake_r, False)
@@ -1093,6 +1168,51 @@ class QuickJsSandbox(Sandbox):
                                     _completion_callback(frame["id"], enqueue),
                                 )
                             )
+                        elif ftype == "search":
+                            event = Event(
+                                kind="search",
+                                name=frame["query"],
+                                options=frame.get("_options"),
+                                call_id=frame["id"],
+                            )
+                            search_result: Optional[CallResult] = None
+                            if on_search is not None:
+                                try:
+                                    search_result = on_search(event)
+                                except Exception as exc:
+                                    search_result = CallResult(
+                                        ok=False,
+                                        error={
+                                            "type": type(exc).__name__,
+                                            "message": _scrub_text(str(exc)),
+                                        },
+                                        result_kind="search",
+                                    )
+                            if not isinstance(search_result, CallResult):
+                                search_result = CallResult(
+                                    ok=False,
+                                    error=_bridge_error("no search supplied"),
+                                    result_kind="search",
+                                )
+                            search_result.result_kind = "search"
+                            search_result.call_id = frame["id"]
+                            if not queue_frame(
+                                _result_frame(frame["id"], search_result)
+                            ):
+                                terminal = frame_error(
+                                    {
+                                        "type": "frame_too_large",
+                                        "message": "result bridge frame exceeded "
+                                        + str(CODEMODE_MAX_BRIDGE_BYTES)
+                                        + " bytes",
+                                    }
+                                )
+                                break
+                            if write_failed:
+                                terminal = frame_error(
+                                    _bridge_error("child stdin closed")
+                                )
+                                break
                         elif ftype == "describe":
                             # Metadata is synchronous on the coordinator
                             # thread: it never enters pending_calls or
@@ -1326,7 +1446,10 @@ def _write_frame(proc: "subprocess.Popen[Any]", obj: dict[str, Any]) -> bool:
 
 
 def _result_frame(call_id: str, result: CallResult) -> dict[str, Any]:
-    frame_type = "describe_result" if result.result_kind == "describe" else "result"
+    frame_type = {
+        "describe": "describe_result",
+        "search": "search_result",
+    }.get(result.result_kind, "result")
     if result.ok:
         return {
             "type": frame_type,

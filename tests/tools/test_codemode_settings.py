@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import os
 
-
 from wichy.config._yaml_settings import SettingsNamespace
+from wichy.tool_manager import ToolManager
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.codemode.config import (
     CODEMODE_MAX_TOOL_CALLS,
     CodemodeConfig,
+    clamp_timeout,
     load,
 )
-from wichy.tools.codemode.access import CodeModeAccess
+from wichy.tools.codemode.tool import CodeModeTool
+from wichy.tools.registry import get_tool_by_name
 
 
 class _FakeSettings:
@@ -53,19 +56,16 @@ def test_timeout_seconds_non_finite_uses_default():
 
 
 def test_tool_manager_skips_codemode_when_disabled(monkeypatch):
-    from wichy.tool_manager import ToolManager
 
-    monkeypatch.setattr(
-        "wichy.tools.codemode.tool.load_codemode_config",
-        lambda: CodemodeConfig(False, 120.0, 200000),
-    )
+    registered = get_tool_by_name("codemode")
+    assert registered is not None
+    monkeypatch.setattr(registered, "is_available", classmethod(lambda cls: False))
     tools = ToolManager().instantiate_all()
     names = [t.name for t in tools]
     assert "codemode" not in names
 
 
 def test_tool_manager_includes_codemode_when_enabled(monkeypatch):
-    from wichy.tool_manager import ToolManager
 
     monkeypatch.setattr(
         "wichy.tools.codemode.tool.load_codemode_config",
@@ -77,7 +77,6 @@ def test_tool_manager_includes_codemode_when_enabled(monkeypatch):
 
 
 def test_codemode_default_is_no():
-    from wichy.tools.codemode.tool import CodeModeTool
 
     assert CodeModeTool.codemode is CodeModeAccess.NO
 
@@ -99,7 +98,6 @@ def test_no_wichy_import_in_child():
 
 
 def test_clamp_timeout_bounds():
-    from wichy.tools.codemode.config import clamp_timeout
 
     assert clamp_timeout(5000, 120.0) == 600.0
     assert clamp_timeout(0.1, 120.0) == 1.0

@@ -2,19 +2,42 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 
 import pytest
 
+from wichy.tool_manager import ToolManager
+from wichy.tools import kill_registry
+from wichy.tools.base import BaseTool
+from wichy.tools.codemode import access
+from wichy.tools.codemode import tool as codemode_tool
 from wichy.tools.codemode.access import (
     CodeModeAccess,
+    build_scope,
+    current_scope,
     restore_final_tools,
+    script_table,
+    server_execution_active,
+    server_execution_scope,
     set_final_tools,
 )
-from wichy.tools.codemode.sandbox import Event, RunState
-from wichy.tools.codemode.tool import CodeModeTool
+from wichy.tools.codemode.config import CodemodeConfig
+from wichy.tools.codemode.discovery import build_script_catalog
+from wichy.tools.codemode.sandbox import (
+    CallResult,
+    Event,
+    Limit,
+    NullSandbox,
+    QuickJsSandbox,
+    RunState,
+)
+from wichy.tools.codemode.tool import CodeModeTool, build_run_outcome, script_entries
+from wichy.tools.helpers import get_tool_definitions
 
 from codemode_fixtures import (
+    CountingDescribeTool,
     EchoParams,
     ErrorTool,
     FakeSandbox,
@@ -55,7 +78,6 @@ def test_text_and_final_value_join():
 
 def test_dispatch_coerces_none_to_empty():
     """The dispatch seam coerces None to an empty string even though BaseTool blocks it."""
-    from wichy.tools.base import BaseTool
 
     class NoneReturning(BaseTool):
         name = "none_returning"
@@ -174,7 +196,6 @@ def test_output_cap_marker_appended():
 
 @real
 def test_tools_call_available_real():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, CallResult
 
     sb = QuickJsSandbox()
     st = RunState()
@@ -198,8 +219,6 @@ def test_tools_call_available_real():
 
 def test_offload_redacts_code():
     # Store plumbing deliberately omitted; the redaction override is the contract.
-    from wichy.tools.codemode.tool import CodeModeTool
-
     t = CodeModeTool(sandbox=FakeSandbox([], final_value=""))
     out = t._offload_input_args({"code": "SECRET_SCRIPT_BODY", "timeout": 5})
     assert out["code"] == "<18 chars of script>"
@@ -208,9 +227,6 @@ def test_offload_redacts_code():
 
 
 def test_host_fault_message_has_no_path():
-    from wichy.tools.base import BaseTool
-    from wichy.tools.codemode.access import CodeModeAccess
-    from codemode_fixtures import EchoParams, FakeSandbox
 
     class Boom(BaseTool):
         name = "boom"
@@ -235,9 +251,6 @@ def test_host_fault_message_has_no_path():
 
 def test_nested_large_result_not_offloaded():
     """A nested call returns the full result even when the tool opts into offload."""
-    from wichy.tools.base import BaseTool
-    from wichy.tools.codemode.access import CodeModeAccess
-    from codemode_fixtures import EchoParams, FakeSandbox
 
     big = "Z" * 50000
 
@@ -288,8 +301,6 @@ def test_unknown_tool_call_rejects_and_named_identifier_is_not_callable():
 
 def test_enabled_native_tools_are_script_callable():
     """Tier-1/2 native tools are YES; note/write/exec tools stay NO or absent."""
-    from wichy.tools.codemode.access import CodeModeAccess
-    from wichy.tool_manager import ToolManager
 
     tools = {t.name: t for t in ToolManager().instantiate_all()}
     enabled = {
@@ -312,9 +323,10 @@ def test_enabled_native_tools_are_script_callable():
 
 
 def test_script_entries_real_name_not_stolen_by_alias():
-    from wichy.tools.codemode.tool import script_entries
 
     class T:
+        codemode = CodeModeAccess.YES
+
         def __init__(self, n):
             self.name = n
 
@@ -325,9 +337,10 @@ def test_script_entries_real_name_not_stolen_by_alias():
 
 
 def test_script_entries_proto_names_are_aliased_not_dropped():
-    from wichy.tools.codemode.tool import script_entries
 
     class T:
+        codemode = CodeModeAccess.YES
+
         def __init__(self, n):
             self.name = n
 
@@ -341,24 +354,28 @@ def test_script_entries_proto_names_are_aliased_not_dropped():
 
 
 def test_duplicate_real_names_get_distinct_script_names():
-    from wichy.tools.codemode.tool import script_entries
 
     class T:
-        def __init__(self, n):
-            self.name = n
+        codemode = CodeModeAccess.YES
 
-    entries = script_entries([T("x"), T("x")])
+        def __init__(self, n, description="tool"):
+            self.name = n
+            self.description = description
+
+    entries = script_entries([T("x", "one"), T("x", "two")])
     script_names = [e.script_name for e in entries]
     assert len(set(script_names)) == 2
 
 
 def test_by_name_duplicate_real_name_keeps_first_tool_call_route():
-    from wichy.tools.codemode.tool import script_entries
 
     class T:
+        codemode = CodeModeAccess.YES
+
         def __init__(self, n, tag):
             self.name = n
             self.tag = tag
+            self.description = tag
 
     entries = script_entries([T("x", "first"), T("x", "second")])
     by_name = {}
@@ -388,6 +405,25 @@ def test_real_execute_child_nested_echo():
     finally:
         restore_final_tools(prev)
     assert out == "hello"
+
+
+@real
+def test_real_unknown_nested_tool_returns_unknown_tool_error():
+    tool = CodeModeTool()
+    scope = build_scope((tool, SimpleEchoTool()), provider_present=True)
+    prev = set_final_tools(scope)
+    try:
+        out = tool.execute(
+            code=(
+                "try { await tools.call('definitely_unknown', {}); }"
+                " catch (e) { return e.name; }"
+                " return 'unexpected success';"
+            ),
+            timeout=30,
+        )
+    finally:
+        restore_final_tools(prev)
+    assert out == "UnknownTool"
 
 
 _OUTPUT_PINS = [
@@ -433,3 +469,480 @@ def test_output_contract_pins(events, final_value, has_value, expected, call_ok)
     if call_ok is not None:
         assert sb.received[-1].ok is call_ok
         assert sb.received[-1].value == "error: it failed"
+
+
+@real
+def test_real_tool_named_search_keeps_helper_and_original_routes():
+
+    class SearchTool(BaseTool):
+        name = "search"
+        description = "A real tool named search"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, *args, **kwargs):
+            return "real-search-result"
+
+    tool = CodeModeTool()
+    prev = set_final_tools(tool_set(SearchTool(), SimpleEchoTool()))
+    try:
+        out = tool.execute(
+            code=(
+                "const keys = Object.keys(tools);"
+                "text(String(keys.includes('search')));"
+                "text(typeof tools.search);"
+                "const found = await tools.search('search');"
+                "const alias = found.tools[0].alias;"
+                "text(found.tools[0].original_name + '|' + alias);"
+                "text(String(alias !== 'search'));"
+                "text(await tools.call('search', {}));"
+                "const meta = await tools.describe('search');"
+                "text(meta.original_name + '|' + meta.name);"
+                "text(await tools[alias]({}));"
+            ),
+            timeout=30,
+        )
+    finally:
+        restore_final_tools(prev)
+    lines = out.splitlines()
+    assert lines[0] == "true"
+    assert lines[1] == "function"
+    original, alias = lines[2].split("|")
+    assert original == "search"
+    assert alias != "search"
+    assert lines[3] == "true"
+    assert lines[4] == "real-search-result"
+    assert lines[5] == f"search|{alias}"
+    assert lines[6] == "real-search-result"
+
+
+def test_search_does_not_execute_or_record_calls():
+
+    tool_obj = CountingDescribeTool()
+    sb = FakeSandbox(
+        [
+            Event(kind="search", name="counted", call_id="s1"),
+            Event(kind="search", name="", call_id="s2"),
+        ],
+        final_value="done",
+    )
+    tool = CodeModeTool(sandbox=sb)
+    prev = set_final_tools(tool_set(tool_obj))
+    try:
+        out = tool.execute(code="x")
+    finally:
+        restore_final_tools(prev)
+    assert out == "done"
+    assert tool_obj.executions == 0
+    assert len(sb.search_received) == 2
+    assert all(r.ok for r in sb.search_received)
+    assert all(r.result_kind == "search" for r in sb.search_received)
+    assert sb.received == []
+    outcome = build_run_outcome(
+        RunState(), None, {"admitted": 0, "cap": False}, [], 1.0
+    )
+    assert outcome.calls == []
+
+
+def test_invalid_search_rejects_without_execution_or_records():
+
+    tool_obj = CountingDescribeTool()
+    sb = FakeSandbox(
+        [Event(kind="search", name="a" * 201, call_id="s1")],
+        final_value="done",
+    )
+    tool = CodeModeTool(sandbox=sb)
+    prev = set_final_tools(tool_set(tool_obj))
+    try:
+        out = tool.execute(code="x")
+    finally:
+        restore_final_tools(prev)
+    assert out == "done"
+    assert tool_obj.executions == 0
+    outcome = build_run_outcome(
+        RunState(), None, {"admitted": 0, "cap": False}, [], 1.0
+    )
+    assert outcome.calls == []
+    result = sb.search_received[-1]
+    assert result.ok is False
+    assert result.error["type"] == "SearchError"
+
+
+def test_unavailable_backend_returns_exact_message_without_records():
+
+    tool = CodeModeTool(sandbox=NullSandbox())
+    prev = set_final_tools(tool_set(SimpleEchoTool()))
+    try:
+        out = tool.execute(code="await tools.echo({});")
+    finally:
+        restore_final_tools(prev)
+    assert out == "[error: CodeModeUnavailable: Code Mode is unavailable.]"
+
+
+def test_describe_uses_effective_server_scope_not_raw_context():
+
+    class OnlyTool(SimpleEchoTool):
+        name = "only_desc"
+        codemode = CodeModeAccess.ONLY
+
+    tool = CodeModeTool(sandbox=FakeSandbox([], final_value=""))
+    prev = set_final_tools(tool_set(OnlyTool()))
+    token = access._SERVER_EXECUTION.set(True)
+    try:
+        result = tool._describe("only_desc", [])
+    finally:
+        access._SERVER_EXECUTION.reset(token)
+        restore_final_tools(prev)
+    assert result.ok is False
+    assert result.error["type"] == "UnknownTool"
+
+
+@real
+def test_real_search_options_round_trip_and_invalid_is_not_bridge_failure():
+    tool = CodeModeTool()
+    prev = set_final_tools(tool_set(SimpleEchoTool(), ErrorTool()))
+    try:
+        out = tool.execute(
+            code=(
+                "const a = await tools.search('e', {});"
+                "const b = await tools.search('e', {limit: 1});"
+                "const c = await tools.search('e', null);"
+                "const d = await tools.search('e');"
+                "let caught = '';"
+                "try { await tools.search('e', {limit: 0}); }"
+                "catch (e) { caught = e.name + '|' + e.message; }"
+                "return [a.returned, b.returned, c.returned, d.returned, "
+                "caught].join(';');"
+            ),
+            timeout=30,
+        )
+    finally:
+        restore_final_tools(prev)
+    parts = out.split(";")
+    assert parts[:4] == ["2", "1", "2", "2"]
+    assert parts[4].startswith("SearchError|")
+    assert "bridge_error" not in out
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: cross-feature acceptance with the real QuickJS backend
+# ---------------------------------------------------------------------------
+
+
+def _acceptance_tool(name, description="purpose", access=None):
+
+    class _AcceptanceTool(BaseTool):
+        name = "acceptance_placeholder"
+        description = "purpose"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def __init__(self, tool_name, tool_description, tool_access):
+            self.name = tool_name
+            self.description = tool_description
+            self.codemode = tool_access
+            self.executions = 0
+            self.seen_values = []
+
+        def execute(self, *args, **kwargs):
+            self.executions += 1
+            self.seen_values.append(kwargs.get("value"))
+            return f"ran:{self.name}:{kwargs.get('value', '')}"
+
+    return _AcceptanceTool(name, description, access or CodeModeAccess.YES)
+
+
+@real
+def test_full_index_displayed_aliases_execute_and_bijection_yes_only(monkeypatch):
+
+    monkeypatch.setattr(
+        "wichy.tools.codemode.tool.load_codemode_config",
+        lambda *a, **k: CodemodeConfig(True, 30.0, 200000),
+    )
+    yes_tools = [
+        _acceptance_tool("alpha", "Alpha purpose"),
+        _acceptance_tool("search", "Reserved-search purpose"),
+        _acceptance_tool("dash-name", "Dashed purpose"),
+        _acceptance_tool("__proto__", "Proto purpose"),
+    ]
+    only = _acceptance_tool("beta-only", "Only purpose", CodeModeAccess.ONLY)
+    provider = CodeModeTool()
+    tools = [*yes_tools, only]
+    final_tools = [*tools, provider]
+    scope = build_scope(tuple(final_tools), provider_present=True)
+
+    definition = [
+        d
+        for d in get_tool_definitions(final_tools, scope)
+        if d["function"]["name"] == "codemode"
+    ][0]
+    description = definition["function"]["description"]
+    displayed = re.findall(
+        r"^- (\S+)(?: \(original: [^)]+\))? \[(YES|ONLY)\] ", description, re.M
+    )
+    assert displayed, description
+    assert {alias for alias, _ in displayed} == {
+        e.alias for e in build_script_catalog(final_tools)
+    }
+    assert {label for _, label in displayed} == {"YES", "ONLY"}
+    assert all(label == "YES" for alias, label in displayed if alias != "beta_only")
+    assert dict(displayed)["beta_only"] == "ONLY"
+
+    exposed = {d["function"]["name"] for d in get_tool_definitions(final_tools, scope)}
+    assert all(t.name in exposed for t in yes_tools)
+    assert only.name not in exposed
+
+    catalog = build_script_catalog(final_tools)
+    alias_to_original = {e.alias: e.original_name for e in catalog}
+    aliases = [e.alias for e in catalog]
+    script = (
+        f"const aliases = {json.dumps(aliases)};"
+        "const results = {};"
+        "for (const a of aliases) { results[a] = await tools[a]({value: 'v'}); }"
+        "return JSON.stringify({runtime: Object.keys(tools), results});"
+    )
+    prev = set_final_tools(scope)
+    try:
+        out = CodeModeTool().execute(code=script, timeout=30)
+    finally:
+        restore_final_tools(prev)
+    observed = json.loads(out)
+    helpers = {"call", "describe", "search"}
+    assert set(observed["runtime"]) - helpers == set(aliases)
+    for alias in aliases:
+        assert observed["results"][alias] == f"ran:{alias_to_original[alias]}:v"
+
+
+@real
+def test_api_scope_only_call_search_describe_do_not_disclose(monkeypatch):
+
+    monkeypatch.setattr(
+        "wichy.tools.codemode.tool.load_codemode_config",
+        lambda *a, **k: CodemodeConfig(True, 30.0, 200000),
+    )
+    yes = _acceptance_tool("api_yes", "Visible YES purpose")
+    only = _acceptance_tool("api_only", "Hidden ONLY purpose", CodeModeAccess.ONLY)
+    provider = CodeModeTool()
+    final_tools = [yes, only, provider]
+    scope = build_scope(
+        tuple(final_tools), provider_present=True, server_execution=True
+    )
+    script = (
+        "const out = {keys: Object.keys(tools)};"
+        "out.search = await tools.search('api', {limit: 20});"
+        "try { await tools.call('api_only', {}); out.call = 'leaked'; }"
+        "catch (e) { out.call = e.name; }"
+        "try { await tools.describe('api_only'); out.describe = 'leaked'; }"
+        "catch (e) { out.describe = e.name; }"
+        "out.yes = await tools.api_yes({value: 'ok'});"
+        "return JSON.stringify(out);"
+    )
+    prev = set_final_tools(scope)
+    try:
+        with server_execution_scope():
+            out = provider.execute(code=script, timeout=30)
+    finally:
+        restore_final_tools(prev)
+    observed = json.loads(out)
+    assert observed["call"] == "UnknownTool"
+    assert observed["describe"] == "UnknownTool"
+    assert observed["yes"] == "ran:api_yes:ok"
+    assert observed["search"]["total_matches"] == 1
+    assert [t["alias"] for t in observed["search"]["tools"]] == ["api_yes"]
+    assert "api_only" not in json.dumps(observed)
+    assert "ONLY" not in json.dumps(observed)
+    assert "api_only" not in observed["keys"]
+
+
+def test_missing_final_scope_fails_before_sandbox_script_or_records():
+
+    counted = CountingDescribeTool()
+    sb = FakeSandbox(
+        [Event(kind="call", name="counted", args={})], final_value="must-not-run"
+    )
+    tool = CodeModeTool(sandbox=sb)
+    before = kill_registry.list_in_flight()
+    previous = access.set_scope(None)
+    try:
+        out = tool.execute(code="await tools.counted({});")
+    finally:
+        access.restore_scope(previous)
+    assert out == "[error: MissingScope: missing final-tool scope]"
+    assert counted.executions == 0
+    assert sb.received == []
+    assert kill_registry.list_in_flight() == before
+
+
+def test_actual_quickjs_constructor_failure_precedes_script_and_records(monkeypatch):
+
+    monkeypatch.setattr(
+        "wichy.tools.codemode.tool.load_codemode_config",
+        lambda *a, **k: CodemodeConfig(True, 30.0, 200000),
+    )
+    constructs = []
+
+    def failing_sandbox():
+        constructs.append(True)
+        raise RuntimeError("quickjs constructor exploded")
+
+    monkeypatch.setattr(codemode_tool, "QuickJsSandbox", failing_sandbox)
+    counted = CountingDescribeTool()
+    before = kill_registry.list_in_flight()
+    prev = set_final_tools(tool_set(counted))
+    try:
+        out = CodeModeTool().execute(code="await tools.counted({});")
+    finally:
+        restore_final_tools(prev)
+    assert constructs == [True]
+    assert out == "[error: CodeModeUnavailable: Code Mode is unavailable.]"
+    assert counted.executions == 0
+    assert kill_registry.list_in_flight() == before
+
+
+def test_worker_installs_effective_scope_and_preserves_owner_and_model():
+
+    class ScopeProbe(BaseTool):
+        name = "scopeprobe"
+        description = "observes worker scope"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+        model_aware = True
+
+        def execute(self, *args, **kwargs):
+            record = kill_registry.current_record()
+            scope = current_scope()
+            return json.dumps(
+                {
+                    "active": server_execution_active(),
+                    "scope_server": bool(scope and scope.server_execution),
+                    "model": kwargs.get("model_str"),
+                    "owner": record.agent_id if record is not None else None,
+                    "table": [t.name for t in script_table(scope)],
+                }
+            )
+
+    class OnlyHidden(BaseTool):
+        name = "onlyhidden"
+        description = "ONLY stays hidden"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.ONLY
+
+        def execute(self, *args, **kwargs):
+            return "leaked"
+
+    probe = ScopeProbe()
+    only = OnlyHidden()
+    provider = CodeModeTool(
+        sandbox=FakeSandbox(
+            [Event(kind="call", name="scopeprobe", args={})], final_value="done"
+        )
+    )
+    scope = build_scope(
+        (probe, only, provider),
+        provider_present=True,
+        server_execution=True,
+        model="host/model",
+    )
+    outer = kill_registry.register(
+        kill_registry.generate_tool_call_id(), "codemode", {}, agent_id="task-owner"
+    )
+    previous_record = kill_registry.current_record()
+    previous_tools = set_final_tools(scope)
+    kill_registry.set_current_record(outer)
+    try:
+        provider.execute(code="await tools.scopeprobe({});")
+    finally:
+        kill_registry.set_current_record(previous_record)
+        kill_registry.finish_call(outer.tool_call_id, expected_record=outer)
+        restore_final_tools(previous_tools)
+    result = json.loads(provider._sandbox.received[-1].value)
+    assert result["active"] is True
+    assert result["scope_server"] is True
+    assert result["model"] == "host/model"
+    assert result["owner"] == "task-owner"
+    assert result["table"] == ["scopeprobe"]
+
+
+def test_nested_yes_wrapper_inherits_server_scope_and_keeps_only_unreachable():
+
+    class YesWrapper(BaseTool):
+        name = "yeswrap"
+        description = "nested YES wrapper"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, *args, **kwargs):
+            outer = current_scope()
+            with server_execution_scope():
+                inner = current_scope()
+                return json.dumps(
+                    {
+                        "active": server_execution_active(),
+                        "outer_server": bool(outer and outer.server_execution),
+                        "inner_server": bool(inner and inner.server_execution),
+                        "table": [t.name for t in script_table(inner)],
+                    }
+                )
+
+    class OnlyHidden(BaseTool):
+        name = "onlyhidden2"
+        description = "ONLY must stay hidden"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.ONLY
+
+        def execute(self, *args, **kwargs):
+            return "leaked"
+
+    wrapper = YesWrapper()
+    only = OnlyHidden()
+    provider = CodeModeTool(
+        sandbox=FakeSandbox(
+            [Event(kind="call", name="yeswrap", args={})], final_value="done"
+        )
+    )
+    scope = build_scope(
+        (wrapper, only, provider), provider_present=True, server_execution=True
+    )
+    previous_tools = set_final_tools(scope)
+    try:
+        provider.execute(code="await tools.yeswrap({});")
+    finally:
+        restore_final_tools(previous_tools)
+    result = json.loads(provider._sandbox.received[-1].value)
+    assert result["active"] is True
+    assert result["outer_server"] is True
+    assert result["inner_server"] is True
+    assert result["table"] == ["yeswrap"]
+
+
+def test_get_tool_definitions_composes_provider_description_per_scope():
+
+    class AlphaTool(SimpleEchoTool):
+        name = "alpha_scope"
+        description = "Alpha scope purpose"
+
+    class BetaTool(SimpleEchoTool):
+        name = "beta_scope"
+        description = "Beta scope purpose"
+
+    provider = CodeModeTool()
+    alpha_scope = build_scope((AlphaTool(), provider), provider_present=True)
+    beta_scope = build_scope((BetaTool(), provider), provider_present=True)
+
+    def codemode_description(scope):
+        return next(
+            d["function"]["description"]
+            for d in get_tool_definitions(scope.tools, scope)
+            if d["function"]["name"] == "codemode"
+        )
+
+    alpha_description = codemode_description(alpha_scope)
+    beta_description = codemode_description(beta_scope)
+
+    assert "alpha_scope" in alpha_description
+    assert "Alpha scope purpose" in alpha_description
+    assert "beta_scope" not in alpha_description
+    assert "beta_scope" in beta_description
+    assert "Beta scope purpose" in beta_description
+    assert "alpha_scope" not in beta_description
+    assert alpha_description != beta_description

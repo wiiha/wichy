@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -16,9 +17,10 @@ from wichy.tools.codemode.access import (
     restore_final_tools,
     set_final_tools,
 )
-from wichy.tools.codemode.tool import CodeModeTool
+from wichy.tools.codemode.sandbox import Event
+from wichy.tools.codemode.tool import RESERVED_SCRIPT_ARGUMENTS, CodeModeTool
 
-from codemode_fixtures import EchoParams, tool_set
+from codemode_fixtures import EchoParams, FakeSandbox, tool_set
 
 
 def _quickjs_available() -> bool:
@@ -234,3 +236,179 @@ def test_real_outer_kill_cancels_active_nested_call() -> None:
     thread.join(3.0)
     if blocker.call_id is not None:
         _wait_record_removed(blocker.call_id)
+
+
+def test_kill_before_worker_thread_starts_prevents_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: list[bool] = []
+
+    class SideEffectTool(BaseTool):
+        name = "prestart_effect"
+        description = "Records execution"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, *args: object, **kwargs: object) -> str:
+            executed.append(True)
+            return "ran"
+
+    sb = FakeSandbox(
+        [Event(kind="call", name="prestart_effect", args={})], final_value="done"
+    )
+    tool = CodeModeTool(sandbox=sb)
+    previous_tools = set_final_tools(tool_set(SideEffectTool()))
+
+    registrations: list[str] = []
+    original_register = kill_registry.register_pending
+
+    def counting_register(*args: object, **kwargs: object):
+        registrations.append(str(args[0]))
+        return original_register(*args, **kwargs)
+
+    monkeypatch.setattr(kill_registry, "register_pending", counting_register)
+
+    original_start = tool._start_worker
+    captured: list[kill_registry.KillRecord] = []
+
+    def start_after_kill(*args: object, **kwargs: object) -> None:
+        record = kwargs.get("record", args[7] if len(args) > 7 else None)
+        assert isinstance(record, kill_registry.KillRecord)
+        # The record already exists and has no worker thread attached yet.
+        assert record.thread is None
+        captured.append(record)
+        assert kill_registry.request_kill(record.tool_call_id, "pre-start stop") is True
+        original_start(*args, **kwargs)
+
+    monkeypatch.setattr(tool, "_start_worker", start_after_kill)
+    try:
+        out = tool.execute(code="x")
+    finally:
+        restore_final_tools(previous_tools)
+
+    assert executed == []
+    assert "pre-start stop" in out
+    assert len(registrations) == 1
+    assert len(captured) == 1
+    assert kill_registry.get_record(captured[0].tool_call_id) is None
+
+
+def test_nested_ownership_ignores_ambient_agent_stack() -> None:
+    seen: list[str | None] = []
+
+    class OwnerTool(BaseTool):
+        name = "owner"
+        description = "Records nested ownership"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, *args: object, **kwargs: object) -> str:
+            record = kill_registry.current_record()
+            seen.append(record.agent_id if record is not None else None)
+            return "ok"
+
+    sb = FakeSandbox([Event(kind="call", name="owner", args={})], final_value="done")
+    tool = CodeModeTool(sandbox=sb)
+    previous_tools = set_final_tools(tool_set(OwnerTool()))
+    kill_registry.push_agent_id("ambient-task")
+    try:
+        out = tool.execute(code="x")
+    finally:
+        kill_registry.pop_agent_id()
+        restore_final_tools(previous_tools)
+    assert out == "done"
+    assert seen == ["root"]
+
+
+def test_nested_ownership_comes_from_enclosing_record() -> None:
+    seen: list[str | None] = []
+
+    class OwnerTool(BaseTool):
+        name = "nested_owner"
+        description = "Records nested ownership"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, *args: object, **kwargs: object) -> str:
+            record = kill_registry.current_record()
+            seen.append(record.agent_id if record is not None else None)
+            return "ok"
+
+    outer_id = kill_registry.generate_tool_call_id()
+    outer = kill_registry.register(outer_id, "codemode", {}, agent_id="task-abc")
+    previous_record = kill_registry.current_record()
+    kill_registry.set_current_record(outer)
+    sb = FakeSandbox(
+        [Event(kind="call", name="nested_owner", args={})], final_value="done"
+    )
+    tool = CodeModeTool(sandbox=sb)
+    previous_tools = set_final_tools(tool_set(OwnerTool()))
+    kill_registry.push_agent_id("other-ambient")
+    try:
+        out = tool.execute(code="x")
+    finally:
+        kill_registry.pop_agent_id()
+        kill_registry.set_current_record(previous_record)
+        kill_registry.finish_call(outer_id, expected_record=outer)
+        restore_final_tools(previous_tools)
+    assert out == "done"
+    assert seen == ["task-abc"]
+
+
+@real
+def test_real_script_rejects_every_reserved_key_without_records_or_credits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class CountingEchoTool(BaseTool):
+        name = "echo_reserved"
+        description = "Counts nested executions"
+        parameters_model = EchoParams
+        codemode = CodeModeAccess.YES
+
+        def execute(self, *args: object, **kwargs: object) -> str:
+            calls.append(dict(kwargs))
+            return str(kwargs.get("value", ""))
+
+    tool_obj = CountingEchoTool()
+    tool = CodeModeTool()
+    previous_tools = set_final_tools(tool_set(tool_obj))
+    keys = sorted(RESERVED_SCRIPT_ARGUMENTS)
+    code = (
+        f"const keys = {json.dumps(keys)};"
+        "const lines = [];"
+        "for (const key of keys) {"
+        "  const args = {value: 'forged'}; args[key] = 'forged';"
+        "  try { await tools.echo_reserved(args); lines.push(key + '=EXECUTED'); }"
+        "  catch (e) { lines.push(key + '=' + String(e && e.message)); }"
+        "}"
+        "lines.push('final=' + await tools.echo_reserved({value: 'final'}));"
+        "text(lines.join('|'));"
+        "return 'done';"
+    )
+    registrations: list[str] = []
+    original_register = kill_registry.register_pending
+
+    def counting_register(*args: object, **kwargs: object):
+        registrations.append(str(args[0]))
+        return original_register(*args, **kwargs)
+
+    monkeypatch.setattr(kill_registry, "register_pending", counting_register)
+    monkeypatch.setattr("wichy.tools.codemode.tool.CODEMODE_MAX_TOOL_CALLS", 1)
+    try:
+        out = tool.execute(code=code, timeout=20)
+    finally:
+        restore_final_tools(previous_tools)
+
+    lines = out.split("|")
+    assert len(lines) == len(keys) + 1
+    for key, line in zip(keys, lines):
+        assert line.startswith(f"{key}=")
+        assert "EXECUTED" not in line
+        assert "reserved argument" in line
+        assert key in line
+    assert lines[-1] == "final=final\ndone"
+    assert calls == [{"value": "final"}]
+    assert len(registrations) == 1
+    assert kill_registry.list_in_flight() == []

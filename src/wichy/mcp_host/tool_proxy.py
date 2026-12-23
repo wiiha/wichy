@@ -15,7 +15,7 @@ from pydantic import Field, create_model
 
 from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.codemode.access import CodeModeAccess
-from wichy.tools.codemode.metadata import filter_schema
+from wichy.tools.schema import filter_schema
 from .client import MCPClient
 
 

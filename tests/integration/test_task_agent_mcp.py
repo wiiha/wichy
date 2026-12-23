@@ -21,6 +21,9 @@ from wichy.mcp_host.async_bridge import mcp_async_bridge
 from wichy.mcp_host.config import MCPConfig, MCPServerConfigHttp
 import wichy.mcp_host.manager as manager_module
 from wichy.mcp_host.manager import MCPManager, _reset_manager
+from wichy.tools.codemode.config import CodemodeConfig
+from wichy.tools.codemode.tool import CodeModeTool
+from wichy.tools.helpers import get_tool_definitions
 from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
 from wichy.tools.task_tool import TaskAgentTool
 
@@ -120,6 +123,7 @@ def _definition(
     name: str,
     tools: list[str] | None = None,
     not_tools: list[str] | None = None,
+    enable_codemode: bool = False,
 ) -> TaskAgentDefinitionBase:
     return TaskAgentDefinitionBase(
         name=name,
@@ -127,6 +131,7 @@ def _definition(
         tools=tools,
         not_tools=not_tools,
         system_prompt="You are a render agent.",
+        enable_codemode=enable_codemode,
     )
 
 
@@ -265,3 +270,70 @@ def test_not_tools_exclusion_keeps_write_proxy_out_of_agent(
     assert any(tool is expected_read for tool in agent.tools)
     assert sum(tool.name == READ_PROXY for tool in agent.tools) == 1
     assert not any(tool.name == WRITE_PROXY for tool in agent.tools)
+
+
+def _set_codemode_enabled(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    cfg = CodemodeConfig(enabled, 120.0, 200000)
+    monkeypatch.setattr("wichy.tools.codemode.config.load", lambda *a, **k: cfg)
+    monkeypatch.setattr(
+        "wichy.tools.codemode.tool.load_codemode_config", lambda *a, **k: cfg
+    )
+
+
+def test_opted_in_global_disabled_warns_and_retains_direct_mcp_fallback(
+    manager: MCPManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager.connect_and_discover(set())
+    _set_codemode_enabled(monkeypatch, False)
+    printed: list[str] = []
+    monkeypatch.setattr(
+        "wichy.tools.task.codemode.user_console.print",
+        lambda msg, **_: printed.append(str(msg)),
+    )
+    definition = _definition(
+        "render-opted-disabled",
+        tools=["test_render_*"],
+        enable_codemode=True,
+    )
+    captured: dict[str, TaskAgent] = {}
+    result = _run_task_tool(
+        monkeypatch, definition, [_final_response("fallback")], captured
+    )
+    assert result == "fallback"
+    agent = captured["agent"]
+    assert not any(getattr(t, "provides_codemode", False) for t in agent.tools)
+    assert agent.provider_present is False
+    assert any("global codemode.enabled is false" in m for m in printed)
+    defs = get_tool_definitions(agent.tools, agent._execution_scope(agent.tools))
+    names = [d["function"]["name"] for d in defs]
+    assert READ_PROXY in names
+    assert WRITE_PROXY in names
+
+
+def test_opted_in_enabled_exposes_one_provider_and_only_selected_mcp(
+    manager: MCPManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager.connect_and_discover(set())
+    _set_codemode_enabled(monkeypatch, True)
+    definition = _definition(
+        "render-opted-enabled",
+        tools=["test_render_*"],
+        not_tools=[WRITE_PROXY],
+        enable_codemode=True,
+    )
+    captured: dict[str, TaskAgent] = {}
+    result = _run_task_tool(monkeypatch, definition, [_final_response("ok")], captured)
+    assert result == "ok"
+    agent = captured["agent"]
+    providers = [t for t in agent.tools if getattr(t, "provides_codemode", False)]
+    assert len(providers) == 1
+    assert isinstance(providers[0], CodeModeTool)
+    assert agent.provider_present is True
+    names = {t.name for t in agent.tools}
+    assert READ_PROXY in names
+    assert WRITE_PROXY not in names
+    defs = get_tool_definitions(agent.tools, agent._execution_scope(agent.tools))
+    codemode_def = next(d for d in defs if d["function"]["name"] == "codemode")
+    description = codemode_def["function"]["description"]
+    assert READ_PROXY in description
+    assert WRITE_PROXY not in description

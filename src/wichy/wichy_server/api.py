@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import functools
-from typing import TYPE_CHECKING, Optional
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Optional
 
 from flask import Blueprint, Response, jsonify, request
 
@@ -16,12 +17,12 @@ if TYPE_CHECKING:
 
 from wichy.helpers.interaction_provider import get_interaction_provider
 from wichy.helpers.verification_provider import get_verification_provider
-from wichy.tools import kill_registry
+from wichy.tools import get_tool_definitions, kill_registry
 from wichy.tools.base import BaseTool
-from wichy.tools.codemode.access import (
-    final_tools_scope,
+from wichy.tools.execution import (
+    ExecutionScope,
     is_direct_exposed,
-    server_execution_scope,
+    scope_context,
 )
 from wichy.tools.task.base import (
     get_task_agent,
@@ -38,6 +39,19 @@ from wichy.wichy_server.tool_results_store import get_tool_results_store
 from wichy.wichy_server.verification_provider import ServerVerificationProvider
 
 logger = logging.getLogger(__name__)
+
+# Host-private fields that must never arrive through untrusted HTTP tool
+# arguments. Checked after tool authorization so an unknown/unauthorized name
+# cannot be distinguished from a reserved-argument attempt.
+_RESERVED_TOOL_ARGUMENTS = (
+    "_verification_granted",
+    "_model_str",
+    "_agent_id",
+    "_tool_call_id",
+    "_registry_record",
+    "_hook_request_stop",
+    "_can_query_results",
+)
 
 _input_queue: Optional[TrackedInputQueue] = None
 
@@ -505,6 +519,10 @@ def register_routes(bp: Blueprint):
     # Tools API
     # -----------------------------------------------------------------------
 
+    def _root_scope(root_agent: Any) -> ExecutionScope:
+        scope: ExecutionScope = root_agent._execution_scope(root_agent.tools)
+        return replace(scope, server_execution=True)
+
     def _find_tool_by_name(tools: list[BaseTool], name: str) -> BaseTool | None:
         for tool in tools:
             if tool.name == name:
@@ -515,16 +533,24 @@ def register_routes(bp: Blueprint):
     @require_active_root_agent
     def get_tools():
         root_agent = _get_active_root_agent()
-        tools = [
-            {
-                "name": tool.name,
-                "description": tool.description,
-                "description_long": tool.description_long,
-                "schema": tool.to_function_definition(),
-            }
-            for tool in root_agent.tools
-            if is_direct_exposed(tool, root_agent.tools)
-        ]
+        scope = _root_scope(root_agent)
+        schemas = {
+            definition["function"]["name"]: definition
+            for definition in get_tool_definitions(root_agent.tools, scope)
+        }
+        tools = []
+        for tool in root_agent.tools:
+            schema = schemas.get(tool.name)
+            if schema is None:
+                continue
+            tools.append(
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "description_long": schema["function"]["description"],
+                    "schema": schema,
+                }
+            )
         return jsonify({"tools": tools})
 
     @bp.route("/tools/execute", methods=["POST"])
@@ -534,19 +560,37 @@ def register_routes(bp: Blueprint):
         data = request.get_json(silent=True) or {}
         name = data.get("name")
         arguments = data.get("arguments", {})
-        verified = bool(data.get("verified", False))
+        raw_verified = data.get("verified", False)
 
         if not isinstance(name, str) or name == "":
             return jsonify({"error": "tool name is required"}), 400
         if not isinstance(arguments, dict):
             return jsonify({"error": "arguments must be an object"}), 400
 
+        scope = _root_scope(root_agent)
         tool = _find_tool_by_name(root_agent.tools, name)
-        if tool is None or not is_direct_exposed(tool, root_agent.tools):
+        if tool is None or not is_direct_exposed(tool, scope):
             # An ONLY tool is script-only. It is rejected with the same shape as
             # an unknown name, before verification, so its existence is not
             # disclosed to a direct API caller.
             return jsonify({"error": "tool not found"}), 404
+
+        # Reserved-input rejection happens after authorization so it cannot
+        # change unknown/unauthorized-name non-disclosure.
+        for reserved in _RESERVED_TOOL_ARGUMENTS:
+            if reserved in arguments:
+                return (
+                    jsonify(
+                        {"error": f"reserved argument {reserved!r} is not allowed"}
+                    ),
+                    400,
+                )
+
+        # Only the JSON boolean true authorizes the approved direct call.
+        # Missing defaults to False; every present non-bool is a 400.
+        if type(raw_verified) is not bool:
+            return jsonify({"error": "verified must be a boolean"}), 400
+        verified = raw_verified
 
         # The "verified" flag is a cooperative signal, not authentication: a
         # hostile caller can set it. Sufficient for a trusted frontend that
@@ -562,26 +606,17 @@ def register_routes(bp: Blueprint):
             )
 
         try:
-            # Record the root agent's final tool list for the duration of the
-            # call so a server-invoked Code Mode script sees the same table the
-            # model would. server_execution_scope then restricts the nested
-            # script table to YES, so ONLY stays unreachable. Both scopes restore
-            # in finally, so a failed call cannot leak state.
-            with final_tools_scope(root_agent.tools), server_execution_scope():
+            # Install the root's explicit server-execution scope: it carries
+            # the construction-time provider snapshot and restricts nested
+            # script tables to YES, so ONLY stays unreachable.
+            with scope_context(scope):
                 if verified:
-                    # Bypass the human-verification decorator by temporarily
-                    # disabling interactive verification, while still running the
-                    # full validate_and_execute pipeline. NOTE: the flag is
-                    # process-global, so nested tool calls of a task agent also
-                    # skip verification while it is set.
-                    from wichy.config.settings import settings
-
-                    previous_skip = settings.skip_human_verification
-                    try:
-                        settings.skip_human_verification = True
-                        result = tool.validate_and_execute(**arguments)
-                    finally:
-                        settings.skip_human_verification = previous_skip
+                    # The grant is bound to this direct call's own kill record
+                    # only; nested calls, workers, and child threads are not
+                    # granted. No process-global setting is mutated.
+                    result = tool.validate_and_execute(
+                        **arguments, _verification_granted=True
+                    )
                 else:
                     result = tool.validate_and_execute(**arguments)
         except Exception:

@@ -13,9 +13,14 @@ from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.registry import get_all_tools
 from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
 from wichy.tools.task_tool import TaskAgentTool
+from wichy.tools.codemode.config import CodemodeConfig
 from wichy.tools.codemode.tool import CodeModeTool
 from wichy.llm_backend import called_tool, function
-from wichy.tools.codemode.access import final_tools_scope, has_usable_codemode
+from wichy.tools.codemode.access import (
+    current_scope,
+    final_tools_scope,
+    has_usable_codemode,
+)
 from wichy.tools.helpers import get_tool_definitions
 import wichy.tools.task.base as task_base
 
@@ -130,9 +135,7 @@ def test_native_only_definition_injects_no_proxies(
 
     _execute(monkeypatch, _definition("native-only", tools=["echo"]))
 
-    assert captured[0] == [
-        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
-    ]
+    assert captured[0] == [t for t in get_all_tools() if t is not TaskAgentTool]
 
 
 def test_opt_in_via_tools_injects_only_matching_proxies(
@@ -256,9 +259,7 @@ def test_empty_manager_pool_is_exactly_registry_minus_task_tool(
 
     _execute(monkeypatch, _definition("parity", tools=["render_*"]))
 
-    expected = [
-        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
-    ]
+    expected = [t for t in get_all_tools() if t is not TaskAgentTool]
     assert len(captured[0]) == len(expected)
     assert all(a is b for a, b in zip(captured[0], expected))
 
@@ -298,9 +299,7 @@ def test_fully_absent_tool_fields_inject_no_proxies(
 
     _execute(monkeypatch, _definition("absent-fields"))
 
-    assert captured[0] == [
-        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
-    ]
+    assert captured[0] == [t for t in get_all_tools() if t is not TaskAgentTool]
 
 
 def test_native_only_not_tools_injects_no_proxies(
@@ -397,9 +396,7 @@ def test_manager_failure_falls_back_to_native_tools(
     result = _execute(monkeypatch, _definition("mcp-unavailable", tools=["render_*"]))
 
     assert result == "done"
-    assert captured[0] == [
-        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
-    ]
+    assert captured[0] == [t for t in get_all_tools() if t is not TaskAgentTool]
     assert not any(isinstance(t, MCPToolProxy) for t in captured[0])
 
 
@@ -443,9 +440,7 @@ def _task_call(name: str, call_id: str = "task-call-1", **args: Any):
 
 
 def _task_pool(proxies: list[MCPToolProxy]) -> list[Any]:
-    native = [
-        t for t in get_all_tools() if t is not TaskAgentTool and t is not CodeModeTool
-    ]
+    native = [t for t in get_all_tools() if t is not TaskAgentTool]
     return native + list(proxies)
 
 
@@ -456,7 +451,9 @@ def _selected_task(
 
 
 def _direct_task_call(agent: TaskAgent, name: str):
-    return agent._tool_call(agent.tools, _task_call(name))
+    return agent._tool_call(
+        agent.tools, _task_call(name), scope=agent._execution_scope(agent.tools)
+    )
 
 
 def test_real_task_agent_exposes_exact_selected_proxy_without_own_codemode() -> None:
@@ -471,7 +468,8 @@ def test_real_task_agent_exposes_exact_selected_proxy_without_own_codemode() -> 
     # Outer root scope: usable Code Mode provider plus the selected proxy.
     with final_tools_scope([provider, proxy]):
         root_names = [
-            d["function"]["name"] for d in get_tool_definitions([provider, proxy])
+            d["function"]["name"]
+            for d in get_tool_definitions([provider, proxy], current_scope())
         ]
         assert proxy.name not in root_names
 
@@ -481,7 +479,12 @@ def test_real_task_agent_exposes_exact_selected_proxy_without_own_codemode() -> 
         assert provider not in agent.tools
         assert has_usable_codemode(agent.tools) is False
 
-        task_names = [d["function"]["name"] for d in get_tool_definitions(agent.tools)]
+        task_names = [
+            d["function"]["name"]
+            for d in get_tool_definitions(
+                agent.tools, agent._execution_scope(agent.tools)
+            )
+        ]
         assert proxy.name in task_names
 
         result, multimodal = _direct_task_call(agent, proxy.name)
@@ -503,7 +506,12 @@ def test_real_task_agent_wildcard_selection_exposes_selected_proxy() -> None:
         assert "render_get_service" in names
         assert "render_list_services" not in names
 
-        task_names = [d["function"]["name"] for d in get_tool_definitions(agent.tools)]
+        task_names = [
+            d["function"]["name"]
+            for d in get_tool_definitions(
+                agent.tools, agent._execution_scope(agent.tools)
+            )
+        ]
         assert "render_get_service" in task_names
         assert "render_list_services" not in task_names
 
@@ -521,9 +529,65 @@ def test_real_task_agent_not_tools_excludes_selected_proxy() -> None:
         agent = _selected_task(definition, [proxy])
 
         assert proxy.name not in {t.name for t in agent.tools}
-        task_names = [d["function"]["name"] for d in get_tool_definitions(agent.tools)]
+        task_names = [
+            d["function"]["name"]
+            for d in get_tool_definitions(
+                agent.tools, agent._execution_scope(agent.tools)
+            )
+        ]
         assert proxy.name not in task_names
 
         result, multimodal = _direct_task_call(agent, proxy.name)
         assert multimodal is None
         assert 'There is no tool called "render_get_service"' in result["content"]
+
+
+def test_explicit_codemode_allowlist_is_recognized_without_missing_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "wichy.tools.task_tool.TASK_AGENT_DEFS",
+        {"allow-codemode": _definition("allow-codemode", tools=["codemode"])},
+    )
+    monkeypatch.setattr(TaskAgent, "run", lambda self: "done")
+    logged: list[str] = []
+    monkeypatch.setattr(
+        task_base.console_task_agents, "log", lambda message: logged.append(message)
+    )
+    set_active_context(None)
+    result = TaskAgentTool().execute(
+        description="allow codemode",
+        prompt="say hello",
+        subagent_type="allow-codemode",
+        max_turns=2,
+        model_str="test/model",
+    )
+    assert result == "done"
+    assert not any(
+        "codemode" in message and "does not exist" in message for message in logged
+    )
+
+
+def test_opted_in_pool_removes_provider_candidates_and_inserts_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    cfg = CodemodeConfig(True, 120.0, 200000)
+    monkeypatch.setattr("wichy.tools.codemode.config.load", lambda *a, **k: cfg)
+    monkeypatch.setattr(
+        "wichy.tools.codemode.tool.load_codemode_config", lambda *a, **k: cfg
+    )
+    captured = _patch_task_agent(monkeypatch)
+    definition = TaskAgentDefinitionBase(
+        name="opted-pool",
+        description="opted",
+        system_prompt="You are a test agent.",
+        tools=["echo"],
+        enable_codemode=True,
+    )
+    _execute(monkeypatch, definition)
+    agent = _real_agent(definition, captured[0])
+    providers = [t for t in agent.tools if getattr(t, "provides_codemode", False)]
+    assert len(providers) == 1
+    assert isinstance(providers[0], CodeModeTool)
+    assert [t.name for t in agent.tools] == ["echo", "codemode"]

@@ -9,6 +9,7 @@ from pydantic import Field
 from wichy.config.settings import settings
 from wichy.console import user_console
 from wichy.skills.registry import SkillRegistry
+from wichy.tools import kill_registry
 from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.errors import format_error
 from wichy.tools.human_verification import in_pipeline_mode, prompt_session
@@ -198,32 +199,35 @@ class SkillScriptTool(BaseTool):
                     f"This skill script requires human verification and cannot run in pipeline mode. "
                     f"Tool: execute_skill_script, skill={params.skill_name}, script={params.script_name}"
                 )
-            user_console.print(
-                "\n[bold yellow]ACTION:[/bold yellow] Execute skill script"
-            )
-            user_console.print(
-                f"skill='{params.skill_name}' script='{params.script_name}'"
-            )
-            if params.args:
-                user_console.print(f"args: {' '.join(params.args)}")
+            record = kill_registry.current_record()
+            direct_grant = record is not None and record.verification_granted
+            if not direct_grant:
+                user_console.print(
+                    "\n[bold yellow]ACTION:[/bold yellow] Execute skill script"
+                )
+                user_console.print(
+                    f"skill='{params.skill_name}' script='{params.script_name}'"
+                )
+                if params.args:
+                    user_console.print(f"args: {' '.join(params.args)}")
 
-            while True:
-                line = prompt_session.prompt("Proceed? (y/n): ")
-                response = str(line).strip().lower()
-                if response.startswith("y"):
-                    break
-                if response.startswith("n"):
-                    reason = (
-                        response.removeprefix("no")
-                        .removeprefix("n")
-                        .removeprefix(",")
-                        .strip()
-                    )
-                    msg = f"User denied execution of skill script: {params.skill_name}/{params.script_name}"
-                    if reason:
-                        msg += f"\nReason: {reason}"
-                    return format_error(msg)
-                user_console.print("Please enter 'y' or 'n <optional reason>'")
+                while True:
+                    line = prompt_session.prompt("Proceed? (y/n): ")
+                    response = str(line).strip().lower()
+                    if response.startswith("y"):
+                        break
+                    if response.startswith("n"):
+                        reason = (
+                            response.removeprefix("no")
+                            .removeprefix("n")
+                            .removeprefix(",")
+                            .strip()
+                        )
+                        msg = f"User denied execution of skill script: {params.skill_name}/{params.script_name}"
+                        if reason:
+                            msg += f"\nReason: {reason}"
+                        return format_error(msg)
+                    user_console.print("Please enter 'y' or 'n <optional reason>'")
 
         # Build command
         command = [str(script_path)] + params.args

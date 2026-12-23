@@ -1,125 +1,176 @@
-"""Leaf definitions for Code Mode access control and the per-call tool table.
+"""Code Mode access rules.
 
-Stdlib only. This module must stay import-cheap: it is imported by
-``tools/base.py``, ``tools/helpers.py`` and ``agent/core.py``, so it must not
-pull in the sandbox, the tool, or anything that imports wichy.
+Generic execution scope mechanics live in ``wichy.tools.execution``. The
+imports below keep the established Code Mode API available to callers.
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Generator, Optional
+from typing import Any
 
-if TYPE_CHECKING:
-    from wichy.tools.base import BaseTool
+from wichy.tools.execution import ExecutionScope
+from wichy.tools.execution import build_scope as _build_scope
+from wichy.tools.execution import child_scope as _child_scope
+from wichy.tools.execution import _SERVER_EXECUTION
+from wichy.tools.execution import current_scope, restore_scope, set_scope
+from wichy.tools.execution import scope_context
+from wichy.tools.execution import server_execution_active, server_execution_scope
+
+__all__ = [
+    "CodeModeAccess",
+    "CodeModePolicy",
+    "ExecutionScope",
+    "_SERVER_EXECUTION",
+    "build_scope",
+    "capture_policy",
+    "child_scope",
+    "current_scope",
+    "final_tools_scope",
+    "get_final_tools",
+    "has_usable_codemode",
+    "is_direct_exposed",
+    "is_script_admitted",
+    "provider_present_for",
+    "restore_final_tools",
+    "scope_context",
+    "script_table",
+    "server_execution_active",
+    "server_execution_scope",
+    "set_final_tools",
+]
+
+
+def is_direct_exposed(tool: Any, final_tools: Any) -> bool:
+    if not isinstance(final_tools, ExecutionScope):
+        final_tools = build_scope(final_tools)
+    return bool(final_tools.policy.is_direct_exposed(tool, final_tools))
 
 
 class CodeModeAccess(Enum):
-    """How a tool may be reached from a Code Mode script.
-
-    ``NO``   -- declared to the model and directly callable, but not from a script.
-    ``YES``  -- declared, directly callable, and callable from a script.
-    ``ONLY`` -- callable only from a script; hidden from the model-facing list.
-                When the final tool list has no usable Code Mode provider, it
-                falls back to being directly callable.
-    """
+    """How a tool may be reached from a Code Mode script."""
 
     NO = "no"
     YES = "yes"
     ONLY = "only"
 
 
-# Context variables, not thread locals: the values follow an async context as
-# well as a thread, and a fresh thread or task starts from the defaults.
-_FINAL_TOOLS: ContextVar[Optional[list["BaseTool"]]] = ContextVar(
-    "codemode_final_tools", default=None
-)
-_SERVER_EXECUTION: ContextVar[bool] = ContextVar(
-    "codemode_server_execution", default=False
-)
+@dataclass(frozen=True)
+class CodeModePolicy:
+    provider_present: bool
+
+    @classmethod
+    def capture(cls, tools: list[Any]) -> "CodeModePolicy":
+        return cls(has_usable_codemode(tools))
+
+    def is_direct_exposed(self, tool: Any, scope: ExecutionScope) -> bool:
+        access = getattr(tool, "codemode", CodeModeAccess.NO)
+        return access is not CodeModeAccess.ONLY or not self.provider_present
 
 
-def set_final_tools(tools: list["BaseTool"]) -> Optional[list["BaseTool"]]:
-    """Record the invoking agent's final tool list for this context.
-
-    Returns the previous value so the caller can restore it in ``finally``.
-    """
-    previous = _FINAL_TOOLS.get()
-    _FINAL_TOOLS.set(list(tools))
-    return previous
-
-
-def restore_final_tools(previous: Optional[list["BaseTool"]]) -> None:
-    """Restore a value returned by :func:`set_final_tools`."""
-    _FINAL_TOOLS.set(previous)
+def has_usable_codemode(final_tools: list[Any]) -> bool:
+    for tool in final_tools:
+        if (
+            getattr(tool, "provides_codemode", False)
+            and getattr(tool, "is_available", lambda: True)()
+        ):
+            return True
+    return False
 
 
-def get_final_tools() -> Optional[list["BaseTool"]]:
-    """Return this context's final tool list, or ``None`` when unset."""
-    return _FINAL_TOOLS.get()
+def capture_policy(tools: Any) -> CodeModePolicy:
+    """Capture the current tool-access policy for an agent's final tool list."""
+    return CodeModePolicy.capture(list(tools))
 
 
-@contextmanager
-def final_tools_scope(tools: list["BaseTool"]) -> Generator[None, None, None]:
-    """Record the tool list for this context for the duration of the block."""
-    previous = set_final_tools(tools)
-    try:
-        yield
-    finally:
-        restore_final_tools(previous)
+def provider_present_for(final_tools: Any) -> bool:
+    if isinstance(final_tools, ExecutionScope):
+        policy = final_tools.policy
+        return bool(getattr(policy, "provider_present", False))
+    return has_usable_codemode(list(final_tools))
 
 
-def server_execution_active() -> bool:
-    """Whether the current context is running a server-invoked tool call."""
-    return _SERVER_EXECUTION.get()
+def build_scope(
+    tools: Any,
+    *,
+    provider_present: bool | None = None,
+    server_execution: bool = False,
+    model: str | None = None,
+) -> ExecutionScope:
+    materialized = tuple(tools)
+    policy = CodeModePolicy(
+        has_usable_codemode(list(materialized))
+        if provider_present is None
+        else provider_present
+    )
+    return _build_scope(
+        materialized,
+        policy=policy,
+        server_execution=server_execution,
+        model=model,
+    )
 
 
-@contextmanager
-def server_execution_scope() -> Generator[None, None, None]:
-    """Mark the block as server execution for the current context.
+def child_scope(
+    parent: ExecutionScope | None,
+    tools: Any,
+    *,
+    provider_present: bool | None = None,
+    server_execution: bool = False,
+    model: str | None = None,
+) -> ExecutionScope:
+    materialized = tuple(tools)
+    policy = CodeModePolicy(
+        has_usable_codemode(list(materialized))
+        if provider_present is None
+        else provider_present
+    )
+    return _child_scope(
+        parent,
+        materialized,
+        policy=policy,
+        server_execution=server_execution,
+        model=model,
+    )
 
-    Inside this scope a Code Mode script table contains only ``YES`` tools:
-    ``ONLY`` is a model-facing control and is never reachable through the API.
-    """
-    token = _SERVER_EXECUTION.set(True)
-    try:
-        yield
-    finally:
-        _SERVER_EXECUTION.reset(token)
+
+def get_final_tools() -> list[Any] | None:
+    scope = current_scope()
+    return None if scope is None else list(scope.tools)
 
 
-def has_usable_codemode(final_tools: list[BaseTool]) -> bool:
-    """Whether the final tool list contains a usable Code Mode provider.
-
-    True iff some tool both provides Code Mode and reports itself available.
-    """
-    return any(tool.provides_codemode and tool.is_available() for tool in final_tools)
+def set_final_tools(tools: Any) -> ExecutionScope | None:
+    scope = tools if isinstance(tools, ExecutionScope) else build_scope(tools)
+    return set_scope(scope)
 
 
-def is_direct_exposed(tool: BaseTool, final_tools: list[BaseTool]) -> bool:
-    """Whether ``tool`` may be declared to the model and called directly.
+restore_final_tools = restore_scope
 
-    ``NO`` and ``YES`` tools are always exposed. An ``ONLY`` tool is exposed
-    only when the final tool list has no usable Code Mode provider, so that an
-    agent without Code Mode receives a direct fallback instead of a hidden tool.
-    """
-    if tool.codemode is not CodeModeAccess.ONLY:
+
+def final_tools_scope(tools: Any) -> Any:
+    scope = tools if isinstance(tools, ExecutionScope) else build_scope(tools)
+    return scope_context(scope)
+
+
+def is_script_admitted(tool: Any, server_execution: bool = False) -> bool:
+    """Whether ``tool`` belongs in the Code Mode script table."""
+    if getattr(tool, "is_task_agent_tool", False):
+        return False
+    if getattr(tool, "name", None) == "task":
+        return False
+    if getattr(tool, "provides_codemode", False):
+        return False
+    access = getattr(tool, "codemode", CodeModeAccess.NO)
+    if access is CodeModeAccess.YES:
         return True
-    return not has_usable_codemode(final_tools)
+    return access is CodeModeAccess.ONLY and not server_execution
 
 
-def script_table(final_tools: list[BaseTool], server_execution: bool) -> list[BaseTool]:
-    """Return the tools reachable from a Code Mode script.
-
-    ``YES`` tools are always included. ``ONLY`` tools are included only when
-    this is not a server execution, since ``ONLY`` is a model-facing control and
-    is never reachable through the API. ``NO`` tools are never included.
-    """
-    return [
-        tool
-        for tool in final_tools
-        if tool.codemode is CodeModeAccess.YES
-        or (tool.codemode is CodeModeAccess.ONLY and not server_execution)
-    ]
+def script_table(final_tools: Any, server_execution: bool = False) -> list[Any]:
+    if isinstance(final_tools, ExecutionScope):
+        tools = list(final_tools.tools)
+        server_execution = server_execution or final_tools.server_execution
+    else:
+        tools = list(final_tools)
+    return [tool for tool in tools if is_script_admitted(tool, server_execution)]

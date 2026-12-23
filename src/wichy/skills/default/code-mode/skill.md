@@ -24,6 +24,7 @@ function, so top-level `await` works. Inside the script:
 - `tools.<name>(args)` -- call a tool whose name is a valid JS identifier.
 - `tools.call("name", args)` -- call any tool by name, including hyphenated names.
 - `tools.describe("name")` -- read a tool's metadata without executing it.
+- `tools.search("query", options)` -- search the authorized tool catalog. Options may contain only `limit`, from 1 to 20. An empty query pages through the catalog. Search results contain no schemas.
 - `text(value)` / `console.log(...)` -- append output. The awaited return
   value is appended last.
 
@@ -37,16 +38,16 @@ discovered differently:
 
 | Kind | Names | How to list them |
 |---|---|---|
-| **Tools** | whatever opted into Code Mode, plus the `call` and `describe` helpers | `Object.keys(tools)` |
+| **Tools** | whatever opted into Code Mode, plus the `call`, `describe`, and `search` helpers | `Object.keys(tools)` |
 | **Harness functions** | `text`, `console.log` | always present; `typeof text === "function"` |
 
 `text` and `console.log` are **not** entries in `tools`. They are function
 arguments the harness passes to your script, so `Object.keys(tools)` will
 never show them. Treat them as always available.
 
-`call` and `describe` **are** keys of `tools`, but they are helper keys, not
+`call`, `describe`, and `search` **are** keys of `tools`, but they are helper keys, not
 tool names. Do not list them as tools. A real tool independently named `call`,
-`describe`, or `text` still has its own alias and remains reachable by its
+`describe`, `search`, or `text` still has its own alias and remains reachable by its
 original name. Verify the harness if unsure:
 
 ```javascript
@@ -76,14 +77,29 @@ Only tools that opted into Code Mode appear in the table. Do not guess names.
 text(JSON.stringify(Object.keys(tools)));
 ```
 
-`call` and `describe` are always present as helpers. If they are the only
+`call`, `describe`, and `search` are always present as helpers. If they are the only
 keys, no tool opted in -- use a direct tool call instead. Filter the helpers
 out before deciding the table is empty:
 
 ```javascript
-const available = Object.keys(tools).filter((n) => n !== "call" && n !== "describe");
+const available = Object.keys(tools).filter((n) => !["call", "describe", "search"].includes(n));
 text(JSON.stringify(available));
 ```
+
+When the full catalog exceeds the static index budget, the provider description
+omits static entries. Use `tools.search` to discover names and `tools.describe`
+to inspect schemas. `Object.keys(tools)` remains authoritative for the current
+script surface.
+
+### Searching The Catalog
+
+`tools.search` queries the authorized catalog. The query is at most 200 UTF-8
+bytes after normalization. `options` may contain only `limit`, an integer from
+1 to 20 with a default of 10. An empty query returns entries in catalog order.
+
+The result has `query`, `total_matches`, `returned`, and `tools` fields. Each
+`tools` entry has `alias`, `original_name`, `access`, and `description`. Results
+contain no schemas; call `tools.describe` for those.
 
 ## Inspecting Tool Metadata
 
@@ -109,7 +125,7 @@ script alias or an original name and resolves to an object with:
 | `parameters` | The argument schema for the callable tool. |
 | `input_schema` | Optional original MCP schema, when available. |
 
-Descriptions are not executed tools: they use no call budget and appear in no
+Searches and descriptions are not executed tools: they use no call budget and appear in no
 call summary. An unknown or unselected name rejects with `UnknownTool` and the
 same `no tool named '<name>'` shape as `tools.call`; there is no available-tool
 list.
@@ -152,20 +168,27 @@ text(JSON.stringify({ tables, rows }));
 
 ## Rules And Limits
 
-- **Tools must opt in.** A tool with `codemode = NO` is not script-callable.
-  Do not rely on a fixed list -- it changes between builds and settings.
+- **Access tiers.** `NO` tools allow no script calls. `YES` tools allow direct
+  and script calls. `ONLY` tools are available only from scripts run by the
+  agent model, not from direct LLM calls or API-invoked Code Mode. Without a
+  usable Code Mode provider, `ONLY` tools remain directly callable.
+  Server-invoked Code Mode exposes `YES` tools only. Code Mode providers and
+  task-agent tools are excluded from nested script calls. Scripts cannot
+  recursively spawn task or Code Mode work. Do not rely on a fixed list of
+  tools -- it changes between builds and settings.
   Check what is available at runtime. The keys of `tools` are the callable
   *tool* names (it does not include `text` or `console.log`, which are always
   present):
 
   ```javascript
-  const available = Object.keys(tools).filter((n) => n !== "call");
+  const available = Object.keys(tools).filter((n) => !["call", "describe", "search"].includes(n));
   text(JSON.stringify(available));
   ```
 
-  If `available` is empty, no other tool opted in -- use direct tool calls.
-  A tool you expect but do not see is not script-callable: call it directly
-  instead. A tool whose name is not a JavaScript identifier (for example
+  If `available` is empty, no other tool is script-callable in this context.
+  A hidden `ONLY` tool requires an agent-model script with a usable provider;
+  API-invoked Code Mode cannot call it. A tool whose name is not a JavaScript
+  identifier (for example
   `my-server_read-file`) appears under an alias with non-identifier
   characters replaced by `_` (`my_server_read_file`). Its original name still
   works through `tools.call`.
@@ -217,5 +240,10 @@ codemode:
   # max_concurrent_calls: 4   # optional, clamped to 1..16
 ```
 
-The tool list is fixed when the agent starts. Restart the agent after you
-change the setting.
+The constructed tool list and description are snapshots. Disabling Code Mode later prevents execution without changing those descriptions. Restart the agent to add the provider after enabling the setting.
+
+Task agents do not use Code Mode by default. A task definition must set
+`enable_codemode: true`, and the global setting must also be enabled. Adding
+`codemode` to the task's `tools` allowlist does not opt it in. A `not_tools`
+exclusion for `codemode` wins. Wichy warns and adds no provider when an opted-in
+task has Code Mode disabled globally or excluded by `not_tools`.

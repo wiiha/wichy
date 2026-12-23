@@ -9,12 +9,14 @@ Protocol (JSON lines, UTF-8, one object per line, ``type`` discriminates).
 child -> parent:
     {"type": "call", "id": str, "name": str, "args": str}   args is a JSON object string
     {"type": "describe", "id": str, "name": str}
+    {"type": "search", "id": str, "query": str, "options": str}
     {"type": "text", "value": str}
     {"type": "done", "ok": bool, "value": str?, "error": {"type": str, "message": str}?}
 
 parent -> child:
     {"type": "result", "id": str, "ok": bool, "payload": str?, "error": {...}?}
     {"type": "describe_result", "id": str, "ok": bool, "payload": str?, "error": {...}?}
+    {"type": "search_result", "id": str, "ok": bool, "payload": str?, "error": {...}?}
 
 Calls and descriptions share one monotonic ``cN`` id space and one JavaScript
 Promise pending map, but they use separate output queues. A call frame consumes
@@ -90,6 +92,7 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
   // description never consumes a credit.
   const queue = [];
   const describeQueue = [];
+  const searchQueue = [];
 
   const errorName = (e) => {
     try { return (e && e.name) ? StringCtor(e.name) : "Error"; }
@@ -207,6 +210,15 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
       invoke(queuePush,queue, { id: id, name: name, args: args });
       return promise;
     },
+    enqueueSearch(id, query, options) {
+      const promise = new PromiseCtor((res, rej) => {
+        invoke(mapSet,pending, id, {
+          res: res, rej: rej, kind: "search", emitted: false,
+        });
+      });
+      invoke(queuePush,searchQueue, { id: id, query: query, options: options });
+      return promise;
+    },
     enqueueDescribe(id, name) {
       const promise = new PromiseCtor((res, rej) => {
         invoke(mapSet,pending, id, {
@@ -230,6 +242,17 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
       }
       return "";
     },
+    takeSearchFrame() {
+      while (true) {
+        const item = invoke(queueShift,searchQueue);
+        if (item === undefined) return "";
+        const entry = invoke(mapGet,pending, item.id);
+        if (!entry) continue;
+        return '{"type":"search","id":' + stringify(item.id) +
+          ',"query":' + stringify(item.query) +
+          ',"options":' + stringify(item.options) + "}";
+      }
+    },
     takeDescribeFrame() {
       while (true) {
         const item = invoke(queueShift,describeQueue);
@@ -245,6 +268,12 @@ globalThis.__CODEMODE_API = (function (maxConcurrentCalls) {
       if (!entry || entry.kind !== "call") return;
       invoke(mapDelete,pending, id);
       if (entry.emitted) credits += 1;
+      entry.res(parse(payloadJson));
+    },
+    resolveSearch(id, payloadJson) {
+      const entry = invoke(mapGet,pending, id);
+      if (!entry || entry.kind !== "search") return;
+      invoke(mapDelete,pending, id);
       entry.res(parse(payloadJson));
     },
     resolveDescribe(id, payloadJson) {
@@ -562,6 +591,41 @@ def _emit_describe(api: dict[str, Any], name: Any) -> Any:
     return api["enqueueDescribe"](describe_id, safe_name)
 
 
+def _emit_search(api: dict[str, Any], query: Any, options: Any) -> Any:
+    search_id = _next_id()
+    if not isinstance(query, str):
+        return api["failed"]("TypeError", _json_text("search query must be a string"))
+    try:
+        if options is None:
+            options_text = "null"
+        elif hasattr(options, "json"):
+            options_text = options.json()
+            if not isinstance(options_text, str):
+                return api["failed"](
+                    "TypeError", _json_text("search options are not serialisable")
+                )
+        else:
+            options_text = json.dumps(options, ensure_ascii=True)
+        decoded = json.loads(options_text)
+        if decoded is not None and not isinstance(decoded, dict):
+            return api["failed"](
+                "TypeError", _json_text("search options must be an object or null")
+            )
+    except Exception as exc:
+        return api["failed"](
+            "TypeError", _json_text(f"search options are not serialisable: {exc}")
+        )
+    frame = {"type": "search", "id": search_id, "query": query, "options": options_text}
+    try:
+        data = _encode_frame(frame)
+    except (TypeError, ValueError) as exc:
+        return api["failed"]("TypeError", _json_text(f"search query: {exc}"))
+    if len(data) > _MAX_BRIDGE_BYTES:
+        _emit_too_large(f"search frame exceeded {_MAX_BRIDGE_BYTES} bytes", abort=True)
+        raise AssertionError("unreachable")
+    return api["enqueueSearch"](search_id, query, options_text)
+
+
 def _expose_tools(ctx: Any, table_names: list[str], api: dict[str, Any]) -> None:
     ctx.eval("globalThis.__TOOLS_RAW = Object.create(null);")
     for name in table_names:
@@ -591,12 +655,17 @@ def _expose_tools(ctx: Any, table_names: list[str], api: dict[str, Any]) -> None
     def describe(name: Any) -> Any:
         return _emit_describe(api, name)
 
+    def search(query: Any, options: Any = None) -> Any:
+        return _emit_search(api, query, options)
+
     ctx.add_callable("__tool_generic", generic_call)
     ctx.eval('globalThis.__TOOLS_RAW["call"] = globalThis.__tool_generic;')
     # Install the helper in the raw table before it is frozen, so a script
     # cannot replace it and every tool entry stays fixed for the run.
     ctx.add_callable("__tool_describe", describe)
     ctx.eval('globalThis.__TOOLS_RAW["describe"] = globalThis.__tool_describe;')
+    ctx.add_callable("__tool_search", search)
+    ctx.eval('globalThis.__TOOLS_RAW["search"] = globalThis.__tool_search;')
     ctx.eval("Object.freeze(globalThis.__TOOLS_RAW);")
 
 
@@ -624,10 +693,13 @@ def _build_api(
     for member in (
         "enqueue",
         "enqueueDescribe",
+        "enqueueSearch",
         "takeFrame",
         "takeDescribeFrame",
+        "takeSearchFrame",
         "resolve",
         "resolveDescribe",
+        "resolveSearch",
         "reject",
         "failed",
         "pendingIds",
@@ -711,7 +783,11 @@ def _emit_ready(api: dict[str, Any]) -> None:
     """
     while True:
         produced = False
-        for member, label in (("takeFrame", "call"), ("takeDescribeFrame", "describe")):
+        for member, label in (
+            ("takeFrame", "call"),
+            ("takeDescribeFrame", "describe"),
+            ("takeSearchFrame", "search"),
+        ):
             try:
                 raw = api[member]()
             except Exception as exc:
@@ -724,7 +800,11 @@ def _emit_ready(api: dict[str, Any]) -> None:
             return
 
 
-_RESULT_KIND = {"result": "call", "describe_result": "describe"}
+_RESULT_KIND = {
+    "result": "call",
+    "describe_result": "describe",
+    "search_result": "search",
+}
 
 
 def _read_matching_result(
@@ -922,6 +1002,8 @@ def _run() -> int:
             if ok:
                 if kind == "describe":
                     api["resolveDescribe"](call_id, payload)
+                elif kind == "search":
+                    api["resolveSearch"](call_id, payload)
                 else:
                     api["resolve"](call_id, _json_text(payload))
             else:

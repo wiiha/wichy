@@ -104,6 +104,10 @@ class KillRecord:
         self.thread_ident = (thread.ident or 0) if thread is not None else 0
         #: True inside a task agent frame: arms the longer backstop grace.
         self.in_task_agent_frame = in_task_agent_frame
+        #: True only for an approved direct server call. This is deliberately
+        #: call-scoped: nested calls, child threads, and workers each get a
+        #: fresh record whose default is False.
+        self.verification_granted = False
         #: For ``task`` tool calls: the agent_id of the spawned task
         #: agent, attached by the task tool after creating it, so a
         #: kill of this call cascades (request_stop + inner kills).
@@ -118,8 +122,8 @@ class KillRecord:
         self._process: Optional[subprocess.Popen[Any]] = None
         #: True once a process-group kill has been attempted.
         self.process_killed = False
-        #: Optional outer-run cancellation callback, supplied by the Code
-        #: Mode coordinator. When set, ``request_kill`` delivers through it
+        #: Optional outer-run cancellation callback, supplied by the owning
+        #: execution coordinator. When set, ``request_kill`` delivers through it
         #: instead of attaching to a process or arming the async monitor.
         #: Signature: ``callback(reason: Optional[str]) -> None``.
         self.outer_run_cancel: Optional[Callable[[Optional[str]], None]] = None

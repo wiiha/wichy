@@ -324,11 +324,17 @@ class AgentCore(ABC):
     # Shared tool execution logic
     # -------------------------------------------------------------------------
 
+    def _execution_scope(self, tools: List["BaseTool"]) -> Any:
+        from wichy.tools.execution import build_scope
+
+        return build_scope(tools, model=getattr(self, "model_str", None))
+
     def _tool_call(
         self,
         tools: List["BaseTool"],
         item: "called_tool",
         inject_model_str: bool = False,
+        scope: Optional[Any] = None,
     ) -> Tuple[Dict, Optional[List[Dict[str, Any]]]]:
         """
         Execute a tool call and return the result message.
@@ -341,7 +347,12 @@ class AgentCore(ABC):
         Returns:
             Tuple of (tool_result_message, multimodal_content_parts or None)
         """
-        from wichy.tools.codemode.access import final_tools_scope, is_direct_exposed
+        from wichy.tools.execution import (
+            current_scope,
+            direct_tools,
+            resolve_direct_tool,
+            scope_context,
+        )
 
         # Sentinel: distinguishes "no matching tool found" from a tool that
         # legitimately returns None. A tool returning None is a valid result
@@ -386,26 +397,20 @@ class AgentCore(ABC):
         if hook_request_stop is not None:
             args["_hook_request_stop"] = hook_request_stop
 
-        start_time = time.monotonic()
-        with final_tools_scope(tools):
-            try:
-                target: Optional["BaseTool"] = None
-                case_matches: List["BaseTool"] = []
-                for tool in tools:
-                    if name == tool.name:
-                        target = tool
-                        break
-                    if tool.name.lower() == name.lower():
-                        case_matches.append(tool)
+        effective_scope = scope if scope is not None else current_scope()
+        if (
+            effective_scope is None
+            or len(effective_scope.tools) != len(tools)
+            or any(
+                left is not right for left, right in zip(effective_scope.tools, tools)
+            )
+        ):
+            effective_scope = self._execution_scope(tools)
 
-                if target is not None and not is_direct_exposed(target, tools):
-                    target = None
-                case_matches = [t for t in case_matches if is_direct_exposed(t, tools)]
-                if target is None and len(case_matches) == 1:
-                    target = case_matches[0]
-                ambiguous = (
-                    case_matches if target is None and len(case_matches) > 1 else []
-                )
+        start_time = time.monotonic()
+        with scope_context(effective_scope):
+            try:
+                target, ambiguous = resolve_direct_tool(tools, name, effective_scope)
 
                 if target is not None:
                     result = target.validate_and_execute(**args)
@@ -440,7 +445,7 @@ class AgentCore(ABC):
                         )
                     elif tools:
                         available = ", ".join(
-                            t.name for t in tools if is_direct_exposed(t, tools)
+                            t.name for t in direct_tools(effective_scope)
                         )
                         result = (
                             'There is no tool called "'
@@ -566,12 +571,19 @@ class AgentCore(ABC):
 
         # Parallel execution when multiple tool calls exist
         if len(response.tool_calls) > 1 and settings.parallel_exec:
+            from wichy.tools.execution import scope_context
+
+            batch_scope = self._execution_scope(tools)
+
             # Each tool gets its own thread; results collected by future index
             def run_one(idx: int, item: "called_tool") -> tuple[
                 int,
                 Tuple[Dict, Optional[List[Dict[str, Any]]]],
             ]:
-                return idx, self._tool_call(tools, item, inject_model_str)
+                with scope_context(batch_scope):
+                    return idx, self._tool_call(
+                        tools, item, inject_model_str, scope=batch_scope
+                    )
 
             with ThreadPoolExecutor(max_workers=8) as executor:
                 futures = {
@@ -591,8 +603,11 @@ class AgentCore(ABC):
                         multimodal_parts.extend(mm_parts)
         else:
             # Sequential path: single tool or --seq-exec / WICHY_PARALLEL_EXEC=false
+            batch_scope = self._execution_scope(tools)
             for i, item in enumerate(response.tool_calls):
-                item_result = self._tool_call(tools, item, inject_model_str)
+                item_result = self._tool_call(
+                    tools, item, inject_model_str, scope=batch_scope
+                )
                 tool_results[i] = item_result
                 tool_message, mm_parts = item_result
                 self.context.append(tool_message)
@@ -675,5 +690,7 @@ class AgentCore(ABC):
         """Get tool definitions for all tools."""
         from wichy.tools import get_tool_definitions
 
-        definitions: List[Dict[str, Any]] = get_tool_definitions(self.tools)
+        definitions: List[Dict[str, Any]] = get_tool_definitions(
+            self.tools, self._execution_scope(self.tools)
+        )
         return definitions

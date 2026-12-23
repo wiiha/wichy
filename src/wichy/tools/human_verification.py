@@ -98,6 +98,13 @@ def require_human_verification(func: Callable) -> Callable:
                 f"Tool: {tool_name}, args: {all_args}"
             )
 
+        # A direct server call may carry a record-bound verification grant.
+        # Only the approved direct call's own record has this field set; a
+        # nested or child-thread call sees its own record (default False).
+        record = kill_registry.current_record()
+        if record is not None and record.verification_granted:
+            return func(*args, **kwargs)
+
         message: Optional[str] = getattr(wrapper, "_action_message", None)
 
         current_vp = get_verification_provider()

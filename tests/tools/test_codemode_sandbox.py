@@ -7,17 +7,22 @@ and the pinned ``quickjs``.
 
 from __future__ import annotations
 
+import io
+import json
 import os
+import sys
 import time
 
 import pytest
 
+from wichy.tools.codemode.config import CODEMODE_MAX_BRIDGE_BYTES
 from wichy.tools.codemode.sandbox import (
     CallResult,
     Limit,
     QuickJsSandbox,
     RunState,
     NullSandbox,
+    _read_line,
 )
 
 
@@ -129,7 +134,6 @@ def test_unicode_round_trip():
 
 @real
 def test_rlimit_as_reported():
-    import sys
 
     if not sys.platform.startswith("linux"):
         pytest.skip("RLIMIT_AS is Linux-only here")
@@ -277,7 +281,6 @@ def test_empty_string_return_is_distinct_from_undefined():
 
 @real
 def test_internal_globals_not_reachable():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState
 
     sb = QuickJsSandbox()
     st = RunState()
@@ -296,7 +299,6 @@ def test_internal_globals_not_reachable():
 
 @real
 def test_proto_and_constructor_not_callable():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState
 
     sb = QuickJsSandbox()
     st = RunState()
@@ -313,7 +315,6 @@ class _FakeProc:
     pid = 999999
 
     def __init__(self, data: str) -> None:
-        import io
 
         self.stdout = io.StringIO(data)
         self.stdin = None
@@ -342,7 +343,6 @@ def _collect(gen):
 
 
 def test_non_object_frame_yields_bridge_error():
-    from wichy.tools.codemode.sandbox import Limit, RunState
 
     for payload in ("[1]\n", '"x"\n', "123\n"):
         events = _collect(
@@ -353,9 +353,6 @@ def test_non_object_frame_yields_bridge_error():
 
 
 def test_call_args_non_object_rejected_as_bridge_error():
-    import json
-
-    from wichy.tools.codemode.sandbox import Limit, RunState
 
     payload = (
         json.dumps({"type": "call", "id": "c1", "name": "echo", "args": "[1,2]"})
@@ -370,9 +367,6 @@ def test_call_args_non_object_rejected_as_bridge_error():
 
 
 def test_frame_flood_is_bounded():
-    import json
-
-    from wichy.tools.codemode.sandbox import Limit, RunState
 
     flood = "".join(
         json.dumps({"type": "stats", "rlimit_as": 1}) + "\n" for _ in range(5000)
@@ -383,10 +377,6 @@ def test_frame_flood_is_bounded():
 
 
 def test_oversized_line_rejected_even_with_newline():
-    import io
-
-    from wichy.tools.codemode.config import CODEMODE_MAX_BRIDGE_BYTES
-    from wichy.tools.codemode.sandbox import _read_line
 
     over = "x" * (CODEMODE_MAX_BRIDGE_BYTES + 10) + "\n"
 
@@ -402,7 +392,6 @@ def test_oversized_line_rejected_even_with_newline():
 
 @real
 def test_text_undefined_emits_undefined_and_continues():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     st = RunState()
@@ -425,7 +414,6 @@ def test_text_undefined_emits_undefined_and_continues():
 
 @real
 def test_function_argument_rejects_without_killing_run():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     gen = sb.run(
@@ -451,7 +439,6 @@ def test_function_argument_rejects_without_killing_run():
 
 @real
 def test_no_argument_call_rejects_without_killing_run():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     gen = sb.run(
@@ -476,7 +463,6 @@ def test_no_argument_call_rejects_without_killing_run():
 
 @real
 def test_array_argument_rejects_without_killing_run():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     gen = sb.run(
@@ -502,7 +488,6 @@ def test_array_argument_rejects_without_killing_run():
 
 @real
 def test_return_value_encoded_for_non_json_types():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     for code, expected in (
         ("return NaN;", "NaN"),
@@ -523,7 +508,6 @@ def test_return_value_encoded_for_non_json_types():
 
 @real
 def test_lone_surrogate_text_does_not_kill_run():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     gen = sb.run(
@@ -545,7 +529,6 @@ def test_lone_surrogate_text_does_not_kill_run():
 
 @real
 def test_lone_surrogate_return_does_not_kill_run():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     gen = sb.run('return "\\ud800";', [], Limit(10, 200000, 1000), RunState())
@@ -560,7 +543,6 @@ def test_lone_surrogate_return_does_not_kill_run():
 
 @real
 def test_valid_surrogate_pair_survives():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     gen = sb.run('return "\\u{1F600}";', [], Limit(10, 200000, 1000), RunState())
@@ -575,7 +557,6 @@ def test_valid_surrogate_pair_survives():
 
 @real
 def test_oversized_arguments_reject_not_empty():
-    from wichy.tools.codemode.sandbox import QuickJsSandbox, Limit, RunState, CallResult
 
     sb = QuickJsSandbox()
     code = (
@@ -671,3 +652,80 @@ def test_legacy_pending_globals_are_not_reachable():
     )
     assert ev.error is None
     assert ev.value == "undefined,undefined,undefined:R"
+
+
+def test_malformed_search_options_are_terminal_bridge_errors():
+
+    frames = [
+        json.dumps({"type": "search", "id": "s1", "query": "x"}),
+        json.dumps({"type": "search", "id": "s1", "query": "x", "options": 1}),
+        json.dumps({"type": "search", "id": "s1", "query": "x", "options": []}),
+        json.dumps({"type": "search", "id": "s1", "query": "x", "options": True}),
+        json.dumps({"type": "search", "id": "s1", "query": "x", "options": "{bad"}),
+        json.dumps(
+            {
+                "type": "search",
+                "id": "s1",
+                "query": "x",
+                "options": "[1, 2]",
+            }
+        ),
+    ]
+    for bad in frames:
+        payload = bad + "\n" + json.dumps({"type": "done", "ok": True}) + "\n"
+        events = _collect(
+            _StubSandbox(payload).run("", [], Limit(1.0, 1000, 10), RunState())
+        )
+        assert events[-1].kind == "done"
+        assert events[-1].error["type"] == "bridge_error"
+
+
+def test_search_options_json_text_decoded_and_null_allowed():
+
+    for options, expected in (('{"limit": 2}', {"limit": 2}), ("null", None)):
+        frame = json.dumps(
+            {
+                "type": "search",
+                "id": "s1",
+                "query": "x",
+                "options": options,
+            }
+        )
+        frame += "\n" + json.dumps({"type": "done", "ok": True}) + "\n"
+        events = _collect(
+            _StubSandbox(frame).run("", [], Limit(1.0, 1000, 10), RunState())
+        )
+        assert events[-1].kind == "done"
+        assert events[-1].error is None
+
+
+def test_pre_cancelled_state_skips_serial_spawn(monkeypatch):
+    spawned = []
+    sb = QuickJsSandbox()
+    monkeypatch.setattr(sb, "_spawn", lambda stderr: spawned.append(True) or None)
+    state = RunState()
+    state.mark_cancelled("already stopped")
+    events = _collect(sb.run("return 1;", [], Limit(1.0, 1000, 10), state))
+    assert spawned == []
+    assert len(events) == 1
+    assert events[0].kind == "done"
+    assert events[0].cancelled is True
+    assert events[0].timed_out is False
+    assert events[0].error is None
+
+
+def test_pre_cancelled_state_skips_concurrent_spawn_and_script(monkeypatch):
+    spawned = []
+    sb = QuickJsSandbox()
+    monkeypatch.setattr(sb, "_spawn", lambda stderr: spawned.append(True) or None)
+    state = RunState()
+    state.mark_cancelled("already stopped")
+    events = _collect(
+        sb.run_concurrent("return 1;", [], Limit(1.0, 1000, 10), state, lambda *a: None)
+    )
+    assert spawned == []
+    assert len(events) == 1
+    assert events[0].kind == "done"
+    assert events[0].cancelled is True
+    assert events[0].timed_out is False
+    assert events[0].error is None

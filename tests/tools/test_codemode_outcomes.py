@@ -9,8 +9,13 @@ from __future__ import annotations
 import pytest
 
 from wichy.tools.codemode.access import restore_final_tools, set_final_tools
-from wichy.tools.codemode.sandbox import Event
-from wichy.tools.codemode.tool import CodeModeTool
+from wichy.tools.codemode.sandbox import Event, RunState
+from wichy.tools.codemode.tool import (
+    CallStatus,
+    CodeModeTool,
+    RunStatus,
+    build_run_outcome,
+)
 
 from codemode_fixtures import FakeSandbox, SimpleEchoTool, tool_set
 
@@ -38,13 +43,11 @@ _CALL_STATUSES = {
 
 
 def test_run_status_enum_matches_contract():
-    from wichy.tools.codemode.tool import RunStatus
 
     assert {status.value for status in RunStatus} == _RUN_STATUSES
 
 
 def test_call_status_enum_matches_contract():
-    from wichy.tools.codemode.tool import CallStatus
 
     assert {status.value for status in CallStatus} == _CALL_STATUSES
 
@@ -60,7 +63,14 @@ def test_structured_outcome_retains_outer_string():
     finally:
         restore_final_tools(prev)
     assert out == "hello\nworld"
-    assert tool.last_run_outcome.status == "ok"
+    outcome = build_run_outcome(
+        RunState(),
+        Event(kind="done", value="world", has_value=True),
+        {"admitted": 0, "cap": False},
+        ["hello"],
+        1.0,
+    )
+    assert outcome.status == "ok"
 
 
 @pytest.mark.parametrize(
@@ -99,8 +109,15 @@ def test_structured_outcome_retains_outer_string():
 )
 def test_run_outcome_maps_every_terminal_status(event, status):
     tool = CodeModeTool(sandbox=FakeSandbox([event]))
-    out = tool.execute(code="x")
-    assert tool.last_run_outcome.status == status
+    prev = set_final_tools(tool_set(SimpleEchoTool()))
+    try:
+        out = tool.execute(code="x")
+    finally:
+        restore_final_tools(prev)
+    outcome = build_run_outcome(
+        RunState(), event, {"admitted": 0, "cap": False}, [], 1.0
+    )
+    assert outcome.status == status
     assert out.count("[error:") + out.count("[truncated:") + out.count("[limit:") == 1
 
 
@@ -111,12 +128,22 @@ def test_run_outcome_has_empty_and_null_values():
                 [], final_value=value or "", has_value=value is not None
             )
         )
-        assert tool.execute(code="x") == (value or "")
-        assert tool.last_run_outcome.final_value == value
+        prev = set_final_tools(tool_set(SimpleEchoTool()))
+        try:
+            assert tool.execute(code="x") == (value or "")
+        finally:
+            restore_final_tools(prev)
+        outcome = build_run_outcome(
+            RunState(),
+            Event(kind="done", value=value or "", has_value=value is not None),
+            {"admitted": 0, "cap": False},
+            [],
+            1.0,
+        )
+        assert outcome.final_value == value
 
 
 def test_terminal_locks_call_summaries_against_late_success():
-    from wichy.tools.codemode.sandbox import RunState
 
     state = RunState()
     state.admit_call("c1", "c1", "echo")

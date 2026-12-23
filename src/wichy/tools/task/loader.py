@@ -75,6 +75,9 @@ def _load_sub_agents_from_single_dir(
             include_env_info=_parse_bool(
                 frontmatter.get("include_env_info"), default=False
             ),
+            enable_codemode=_parse_bool(
+                frontmatter.get("enable_codemode"), default=False
+            ),
         )
 
     return agents

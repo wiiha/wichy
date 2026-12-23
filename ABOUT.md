@@ -215,6 +215,19 @@ Predefined sub-agent types:
 | `data-analysis`   | `duckdb_load`, `duckdb_query`, `duckdb_schema`, `duckdb_status`, `duckdb_persist`, `duckdb_load_db`, `duckdb_reset`, `glob`, `list_files`, `read_file`, `ask_user_question` | SQL-based data analysis with DuckDB              |
 | `general-purpose` | `ask_user_question`, `bash`, `read_file`, `glob`, `search_in_files`, `insert_lines`, `list_files`, `replace_text`, `todo`, `web_fetch`, `web_search`, `write_file`          | Complex multi-step research and coding tasks     |
 
+##### Code Mode in task agents
+
+Code Mode is off by default for task agents. A definition opts in with `enable_codemode: true`, and the global `codemode.enabled` setting must also be `true`. Listing `codemode` in `tools` does not opt in; a matching `not_tools` pattern excludes the provider. With the global setting disabled or with `not_tools` matching `codemode`, a warning is printed and no Code Mode provider is added. `task` and `codemode` cannot be called recursively from scripts.
+
+```markdown
+---
+name: research-codemode
+description: Research with scripted tool calls
+tools: read_file,search_in_files
+enable_codemode: true
+---
+```
+
 #### Data / DuckDB
 
 | Tool             | Class               | Description                                                             |
@@ -307,6 +320,8 @@ use them:
 `BashTool` classifies many shell commands as safe or destructive. Destructive commands (`rm`, `dd`, `mkfs`, etc.), dangerous flags, and redirect/pipe operators trigger a y/n prompt before execution. Verification is skipped in pipeline mode or when `WICHY_SKIP_HUMAN_VERIFICATION` is set.
 
 For the **server API**, every tool inherits `needs_verification_in_api = True` by default. Read-only and safe tools explicitly opt out (`needs_verification_in_api = False`). State-mutating tools such as `write_file`, `replace_text`, `insert_lines`, `bash`, `browser_act`, `browser_raw`, `task`, `todo`, `ask_user_question`, and `execute_skill_script` retain the default `True` and require a cooperative `verified=true` flag when executed through the API.
+
+`verified=true` is a cooperative signal, not authentication. An approval binds to one direct tool call record. It is not inherited by nested calls, child threads, parallel calls, or descendant task agents; these each require their own normal verification. Approval does not sandbox the approved tool's implementation.
 
 **Note:** The source tree also contains `TreeTool` and `PingTool`, but they are not imported by default and therefore not available to agents unless explicitly imported.
 
@@ -615,7 +630,7 @@ Task agents can use tools from configured MCP servers. They receive the same dis
 
 Proxied tool names are prefixed with the configured server name: a server `render` exposing `list_services` appears as `render_list_services`; a server `test_render` exposing the same tool appears as `test_render_render_list_services`. Definition patterns must match the prefixed name.
 
-MCP tools are opt-in per definition. A task-agent definition receives MCP tools only if its `tools` or `not_tools` patterns reference at least one MCP tool name. Patterns are glob patterns matched case-insensitively. Definitions with no MCP-referencing patterns keep native tools only, exactly as before.
+MCP tools are opt-in per definition. A task-agent definition receives MCP tools only if its `tools` or `not_tools` patterns reference at least one MCP tool name. Patterns are glob patterns matched case-insensitively. Definitions with no MCP-referencing patterns receive no MCP tools. Code Mode has a separate opt-in described above.
 
 ```markdown
 ---

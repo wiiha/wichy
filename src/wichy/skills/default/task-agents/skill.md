@@ -145,6 +145,10 @@ Task: Fix the specific bug identified. In src/cli_parser.py, add the missing
 `seq_exec: bool = False` field to the CliConfig dataclass at line 24.
 ```
 
+## Code Mode Opt-In
+
+A delegation brief cannot grant Code Mode. The task definition needs `enable_codemode: true`, and the global `codemode.enabled` setting must be `true`. Naming `codemode` in `tools` is not an opt-in, and a `not_tools` exclusion wins. The brief should identify the intended tools and the expected scripted workflow.
+
 ## Common Failure Modes
 
 | Failure                         | Cause                              | Fix                                      |
@@ -155,3 +159,4 @@ Task: Fix the specific bug identified. In src/cli_parser.py, add the missing
 | Tests fail after change         | Forgot to import, wrong field name | Run tests after implementation           |
 | Two agents collide              | Same file modified in parallel     | Different files per agent, or sequential |
 | Agent asks clarifying questions | Prompt was vague                   | Rewrite with full context                |
+| Agent cannot use Code Mode | Definition or global setting does not enable it | Set `enable_codemode: true` and enable global Code Mode |

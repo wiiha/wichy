@@ -9,6 +9,7 @@ performed (that belongs to Stage 3).
 from __future__ import annotations
 
 import copy
+import json
 from typing import Literal, Optional, Union
 
 import pytest
@@ -17,6 +18,7 @@ from pydantic import Field
 from wichy.constants import HIDE_FROM_LLM_PREFIX
 from wichy.mcp_host.tool_proxy import MCPToolProxy
 from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.codemode.metadata import build_description
 from wichy.tools.codemode.tool import script_entries
 
@@ -300,6 +302,7 @@ class AliasTool(BaseTool):
     description = "Short description"
     description_long = "  Long description with detail.  "
     parameters_model = AliasParameters
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args, **kwargs) -> str:
         return "alias"
@@ -309,6 +312,7 @@ class FallbackDescriptionTool(BaseTool):
     name = "fallback"
     description = "  Fallback description.  "
     parameters_model = EmptyParameters
+    codemode = CodeModeAccess.YES
 
     def execute(self, *args, **kwargs) -> str:
         return "fallback"
@@ -356,7 +360,6 @@ class TestBuildDescription:
         assert "$defs" in payload["input_schema"]
 
     def test_payload_is_json_safe(self):
-        import json
 
         payload = build_description(script_entries([AliasTool()])[0])
         assert json.loads(json.dumps(payload)) == payload

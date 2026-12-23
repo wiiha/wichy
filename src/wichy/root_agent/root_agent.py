@@ -69,6 +69,25 @@ class _TurnStopState:
 
 
 class RootAgent(AgentCore):
+    @property
+    def provider_present(self) -> bool:
+        return self._tool_policy.provider_present
+
+    def _execution_scope(self, tools: List[BaseTool]) -> Any:
+        from wichy.tools.execution import (
+            child_scope,
+            current_scope,
+            require_same_tools,
+        )
+
+        scope = child_scope(
+            current_scope(),
+            tools,
+            policy=self._tool_policy,
+            model=self.model_str,
+        )
+        return require_same_tools(scope, self.tools)
+
     def __init__(
         self,
         model_str: str,
@@ -107,6 +126,9 @@ class RootAgent(AgentCore):
         self._display_name = display_name
         self._model_str = model_str
         self.tools = tools
+        from wichy.tools.codemode.access import capture_policy
+
+        self._tool_policy = capture_policy(tools)
         self.skills = skills or {}
         console.log(
             {"model_str": self.model_str, "tools": ", ".join([t.name for t in tools])}
@@ -425,7 +447,7 @@ class RootAgent(AgentCore):
         )
         if not nudge_turn:
             self.context.append({"role": ROLE_USER, "content": line})
-        tool_defs = get_tool_definitions(self.tools)
+        tool_defs = get_tool_definitions(self.tools, self._execution_scope(self.tools))
         invoker = (self._llm_invoker_factory or LlmInvoker)(self, tool_defs)
 
         response = invoker()

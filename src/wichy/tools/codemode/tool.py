@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from contextlib import nullcontext
 from enum import Enum
 from typing import Any, Generator, Iterable, NamedTuple, Optional
 
@@ -19,6 +20,13 @@ from wichy.tools.base import BaseTool, ParametersModel
 from wichy.tools.codemode.access import CodeModeAccess
 from wichy.tools.codemode.config import CODEMODE_MAX_TOOL_CALLS, clamp_timeout
 from wichy.tools.codemode.config import load as load_codemode_config
+from wichy.tools.codemode.discovery import (
+    build_script_catalog,
+    compose_description,
+    original_name_routes,
+    search_catalog,
+)
+from wichy.tools.codemode.metadata import build_description
 from wichy.tools.codemode.sandbox import (
     CallResult,
     CallSummary,
@@ -27,6 +35,12 @@ from wichy.tools.codemode.sandbox import (
     QuickJsSandbox,
     RunState,
     Sandbox,
+)
+from wichy.tools.execution import (
+    ExecutionScope,
+    current_scope,
+    scope_context,
+    server_execution_active,
 )
 
 
@@ -85,67 +99,18 @@ class CodeModeParameters(ParametersModel):
 
 _PATH_RE = re.compile(r"(/[\w.\-]+){2,}")
 
-# Names a script already binds. A tool with one of these names cannot be
-# exposed as the same dotted identifier.
-_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
-_SCRIPT_RESERVED = frozenset(
-    {
-        "call",
-        "describe",
-        "text",
-        "console",
-        "tools",
-        "constructor",
-        "__proto__",
-        "prototype",
-    }
-)
-
 
 class _ScriptEntry(NamedTuple):
     script_name: str
     tool: Any
 
 
-def _scrub_ident(name: str) -> str:
-    """Turn any tool name into a JavaScript identifier."""
-    base = re.sub(r"[^A-Za-z0-9_$]", "_", name) or "tool"
-    if not _IDENT_RE.match(base):
-        base = "_" + base
-    return base
-
-
 def script_entries(tools: Iterable[Any]) -> list["_ScriptEntry"]:
-    """Map tools to the names a script uses, keeping every tool reachable.
-
-    An identifier-safe name that no script global uses keeps its name. Every
-    other name gets a deterministic alias. Nothing is dropped, so
-    ``Object.keys(tools)`` lists exactly the tools a script can call.
-    When two tools share a real name, only the first keeps that name as a
-    ``tools.call`` route; the other is reachable by its alias.
-    """
-    tools = list(tools)
-    taken: set[str] = set(_SCRIPT_RESERVED)
-    claimed: dict[int, str] = {}
-    # Phase 1: identifier-safe, non-reserved real names claim themselves once.
-    for idx, t in enumerate(tools):
-        if _IDENT_RE.match(t.name) and t.name not in taken:
-            taken.add(t.name)
-            claimed[idx] = t.name
-    # Phase 2: every other tool gets a deterministic, collision-free alias.
-    entries: list[_ScriptEntry] = []
-    for idx, t in enumerate(tools):
-        if idx in claimed:
-            entries.append(_ScriptEntry(claimed[idx], t))
-            continue
-        base = _scrub_ident(t.name)
-        name, i = base, 2
-        while name in taken:
-            name = f"{base}_{i}"
-            i += 1
-        taken.add(name)
-        entries.append(_ScriptEntry(name, t))
-    return entries
+    """Delegate to the canonical discovery catalog for script names."""
+    return [
+        _ScriptEntry(entry.alias, entry.tool)
+        for entry in build_script_catalog(list(tools))
+    ]
 
 
 def _scrub_path(text: str) -> str:
@@ -171,6 +136,104 @@ def _truncated(reason: str) -> str:
 
 def _limit_marker(kind: str, value: str) -> str:
     return _truncated(f"{kind} {value}")
+
+
+def _unavailable() -> str:
+    return "[error: CodeModeUnavailable: Code Mode is unavailable.]"
+
+
+RESERVED_SCRIPT_ARGUMENTS = frozenset(
+    {
+        "model_str",
+        "_model_str",
+        "_verification_granted",
+        "_agent_id",
+        "_tool_call_id",
+        "_registry_record",
+        "_hook_request_stop",
+        "_can_query_results",
+    }
+)
+
+
+def _reserved_argument_error(args: Any) -> Optional[str]:
+    if not isinstance(args, dict):
+        return None
+    for key in args:
+        if key in RESERVED_SCRIPT_ARGUMENTS:
+            return str(key)
+    return None
+
+
+def build_run_outcome(
+    state: RunState,
+    event: Optional[Event],
+    counts: dict[str, Any],
+    buffer: list[str],
+    timeout: float,
+) -> RunOutcome:
+    """Build one immutable run outcome for a single execute() call."""
+    if counts.get("cap"):
+        status = RunStatus.CALL_CAP
+        error = {"type": "CallCap", "message": "tool call limit exceeded"}
+        truncated = True
+    elif event is not None and event.timed_out:
+        status = RunStatus.TIMEOUT
+        error = {"type": "Timeout", "message": "codemode timeout"}
+        truncated = True
+    elif event is not None and event.cancelled:
+        status = RunStatus.CANCELLED
+        error = {
+            "type": "Cancelled",
+            "message": state.cancel_reason() or "user stopped",
+        }
+        truncated = False
+    elif event is not None and event.error is not None:
+        error_type = event.error.get("type", "Error")
+        status = {
+            "OutputCap": RunStatus.OUTPUT_CAP,
+            "frame_too_large": RunStatus.FRAME_TOO_LARGE,
+            "ChildCrash": RunStatus.CHILD_CRASH,
+            "sandbox_unavailable": RunStatus.SANDBOX_UNAVAILABLE,
+            "ImportError": RunStatus.SANDBOX_UNAVAILABLE,
+        }.get(error_type, RunStatus.SCRIPT_ERROR)
+        if error_type in ("bridge_error", "Bridge") or "bridge" in error_type.lower():
+            status = RunStatus.BRIDGE_ERROR
+        error = event.error
+        truncated = status in (RunStatus.OUTPUT_CAP, RunStatus.FRAME_TOO_LARGE)
+    else:
+        status = RunStatus.OK
+        error = None
+        truncated = False
+    final_value = (
+        event.value
+        if event is not None and event.has_value and status is RunStatus.OK
+        else None
+    )
+    return RunOutcome(
+        status.value,
+        list(buffer),
+        final_value,
+        error,
+        truncated,
+        state.call_summaries(),
+    )
+
+
+def _missing_scope() -> str:
+    return "[error: MissingScope: missing final-tool scope]"
+
+
+def _search_options(raw: Any) -> Any:
+    """Decode the child's JSON text options into a plain object or None."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("search options must be valid JSON") from exc
+    return raw
 
 
 class CodeModeTool(BaseTool):
@@ -240,18 +303,28 @@ class CodeModeTool(BaseTool):
         return load_codemode_config().enabled
 
     def __init__(self, sandbox: Optional[Sandbox] = None) -> None:
-        self._sandbox: Sandbox = sandbox or QuickJsSandbox()
-        self.last_run_outcome = RunOutcome(
-            RunStatus.OK.value, [], None, None, False, []
-        )
+        self._sandbox: Optional[Sandbox] = sandbox
+
+    def to_scoped_function_definition(self, scope: Any) -> dict[str, Any]:
+        """Compose the Code Mode description for the effective scope."""
+        composed = compose_description(self, scope.tools, scope)
+        return self.to_function_definition(composed.description)
+
+    def _get_sandbox(self) -> Optional[Sandbox]:
+        if self._sandbox is None:
+            try:
+                self._sandbox = QuickJsSandbox()
+            except Exception:
+                self._sandbox = None
+        return self._sandbox
 
     def execute(self, *args: Any, **kwargs: Any) -> str:
-        # Capture the agent id now: it is popped before execute() and absent
-        # from kwargs by the time we are here.
-        from wichy.tools.kill_registry import current_agent_id
+        from wichy.tools import kill_registry
 
-        agent_id = current_agent_id() or "root"
-        cfg = load_codemode_config()
+        try:
+            cfg = load_codemode_config()
+        except Exception:
+            return _unavailable()
         code: str = kwargs["code"]
         timeout = clamp_timeout(kwargs.get("timeout"), cfg.timeout_seconds)
         limits = Limit(
@@ -261,26 +334,34 @@ class CodeModeTool(BaseTool):
             max_concurrent_calls=cfg.max_concurrent_calls,
         )
 
-        entries = script_entries(self._script_table())
-        names = [e.script_name for e in entries]
-        # Script names are always unique. A real name is also registered as a
-        # second route, but only the first tool claiming a real name wins, so a
-        # duplicate real name never silently overwrites a script route.
+        if not cfg.enabled:
+            return _unavailable()
+        scope = self._scope()
+        if scope is None:
+            return _missing_scope()
+        outer_record = kill_registry.current_record()
+        # Nested ownership comes only from the enclosing kill record. The
+        # ambient task-agent stack is not authoritative (especially on fresh
+        # workers); a legitimate direct root execute owns calls as "root".
+        agent_id = outer_record.agent_id if outer_record is not None else "root"
+        sandbox = self._get_sandbox()
+        if sandbox is None:
+            return _unavailable()
+        preflight = getattr(sandbox, "preflight", None)
+        if callable(preflight) and preflight() is not None:
+            return _unavailable()
+        catalog = build_script_catalog(scope.tools, scope.server_execution)
+        entries = [_ScriptEntry(e.alias, e.tool) for e in catalog]
+        names = [e.alias for e in catalog]
         by_name: dict[str, BaseTool] = {}
         for e in entries:
             by_name[e.script_name] = e.tool
-        real_names = {e.tool.name for e in entries}
-        for e in entries:
-            if e.tool.name not in real_names or e.script_name == e.tool.name:
-                continue
-            by_name.setdefault(e.tool.name, e.tool)
+        for name, entry in original_name_routes(catalog).items():
+            by_name.setdefault(name, entry.tool)
 
         state = RunState()
         counts = {"admitted": 0, "cap": False}
         buffer: list[str] = []
-        from wichy.tools import kill_registry
-
-        outer_record = kill_registry.current_record()
 
         def on_outer_cancel(reason: Optional[str]) -> None:
             # Nonblocking: cancels the run and hands nested kills to a daemon.
@@ -289,23 +370,93 @@ class CodeModeTool(BaseTool):
         def on_call(event: Event, callback: Any) -> None:
             if state.is_cancelled():
                 return
+            reserved = _reserved_argument_error(event.args)
+            if reserved is not None:
+                callback(
+                    _call_result(
+                        ok=False,
+                        error={
+                            "type": "InvalidArguments",
+                            "message": f"reserved argument {reserved!r} is not allowed",
+                        },
+                        status=CallStatus.TOOL_ERROR,
+                    )
+                )
+                return
             counts["admitted"] += 1
             if counts["admitted"] > limits.max_tool_calls:
                 counts["cap"] = True
                 state.request_cancel(None)
                 return
             state.admit_call(event.call_id, event.call_id, event.name)
-            self._start_worker(event, callback, by_name, state, agent_id)
+            target = by_name.get(event.name)
+            if target is None:
+                # Unknown/no-access names resolve without a kill record.
+                self._start_worker(
+                    event,
+                    callback,
+                    by_name,
+                    state,
+                    agent_id,
+                    scope.model,
+                    sandbox,
+                    record=None,
+                    scope=scope,
+                )
+                return
+            record = self._register_nested_call(target, event, agent_id, state)
+            if record is None:
+                result = _call_result(
+                    ok=False,
+                    error={"type": "Cancelled", "message": "cancelled"},
+                    status=CallStatus.CANCELLED,
+                )
+                result.call_id = event.call_id
+                state.resolve_call(
+                    event.call_id,
+                    result.status or CallStatus.OK.value,
+                    result.error,
+                )
+                callback(result)
+                return
+            self._start_worker(
+                event,
+                callback,
+                by_name,
+                state,
+                agent_id,
+                scope.model,
+                sandbox,
+                record,
+                scope,
+            )
 
         def on_describe(event: Event) -> CallResult:
             return self._describe(event.name, entries)
+
+        def on_search(event: Event) -> CallResult:
+            try:
+                result = search_catalog(
+                    catalog, event.name, _search_options(event.options)
+                )
+            except Exception as exc:
+                return CallResult(
+                    ok=False,
+                    error={"type": "SearchError", "message": _safe_msg(exc)},
+                    result_kind="search",
+                )
+            return CallResult(
+                ok=True,
+                value=json.dumps(result, ensure_ascii=True),
+                result_kind="search",
+            )
 
         if outer_record is not None:
             kill_registry.attach_outer_cancel(outer_record, on_outer_cancel)
         gen: Optional[Generator[Event, Any, None]] = None
         try:
-            gen = self._sandbox.run_concurrent(
-                code, names, limits, state, on_call, on_describe
+            gen = sandbox.run_concurrent(
+                code, names, limits, state, on_call, on_describe, on_search
             )
             event = self._drive_concurrent(gen, limits, counts, buffer)
         except Exception as exc:
@@ -322,51 +473,15 @@ class CodeModeTool(BaseTool):
             state.request_active_kills(state.cancel_reason())
             if outer_record is not None:
                 kill_registry.detach_outer_cancel(outer_record, on_outer_cancel)
-        if counts["cap"]:
-            status = RunStatus.CALL_CAP
-            error = {"type": "CallCap", "message": "tool call limit exceeded"}
-            truncated = True
-        elif event is not None and event.timed_out:
-            status = RunStatus.TIMEOUT
-            error = {"type": "Timeout", "message": "codemode timeout"}
-            truncated = True
-        elif event is not None and event.cancelled:
-            status = RunStatus.CANCELLED
-            error = {
-                "type": "Cancelled",
-                "message": state.cancel_reason() or "user stopped",
-            }
-            truncated = False
-        elif event is not None and event.error is not None:
-            error_type = event.error.get("type", "Error")
-            status = {
-                "OutputCap": RunStatus.OUTPUT_CAP,
-                "frame_too_large": RunStatus.FRAME_TOO_LARGE,
-                "ChildCrash": RunStatus.CHILD_CRASH,
-                "sandbox_unavailable": RunStatus.SANDBOX_UNAVAILABLE,
-                "ImportError": RunStatus.SANDBOX_UNAVAILABLE,
-            }.get(error_type, RunStatus.SCRIPT_ERROR)
-            if (
-                error_type in ("bridge_error", "Bridge")
-                or "bridge" in error_type.lower()
-            ):
-                status = RunStatus.BRIDGE_ERROR
-            error = event.error
-            truncated = status in (RunStatus.OUTPUT_CAP, RunStatus.FRAME_TOO_LARGE)
-        else:
-            status = RunStatus.OK
-            error = None
-            truncated = False
-        state.set_terminal(status.value, error, truncated)
-        final_status = state.terminal_status() or status.value
+        outcome = build_run_outcome(state, event, counts, buffer, timeout)
+        state.set_terminal(outcome.status, outcome.error, outcome.truncated)
+        final_status = state.terminal_status() or outcome.status
         state.finalize_calls(
             CallStatus.TIMED_OUT.value
             if final_status == RunStatus.TIMEOUT.value
             else CallStatus.CANCELLED.value
         )
-        if counts["cap"]:
-            pass
-        elif event is not None:
+        if not counts["cap"] and event is not None:
             if event.timed_out:
                 buffer.append(_limit_marker("timeout after", f"{timeout:g}s"))
             elif event.cancelled:
@@ -379,23 +494,15 @@ class CodeModeTool(BaseTool):
                             "output exceeded", f"{limits.max_output_chars} chars"
                         )
                     )
+                elif event.error.get("type") in (
+                    "sandbox_unavailable",
+                    "ImportError",
+                ):
+                    buffer.append(_unavailable())
                 else:
                     buffer.append(_sanitize_error(event.error))
             elif event.has_value:
                 buffer.append(event.value)
-        final_value = (
-            event.value
-            if event is not None and event.has_value and status is RunStatus.OK
-            else None
-        )
-        self.last_run_outcome = RunOutcome(
-            final_status,
-            list(buffer),
-            final_value,
-            state.terminal_error(),
-            state.terminal_truncated(),
-            state.call_summaries(),
-        )
         return "\n".join(buffer)
 
     def _drive_concurrent(
@@ -421,6 +528,40 @@ class CodeModeTool(BaseTool):
         except StopIteration:
             return Event(kind="done", error={"type": "Bridge", "message": "closed"})
 
+    def _register_nested_call(
+        self,
+        target: BaseTool,
+        event: Event,
+        agent_id: str,
+        state: RunState,
+    ) -> Any:
+        """Register the nested call on the coordinator before its worker starts."""
+        from wichy.tools import kill_registry
+
+        call_id = kill_registry.generate_tool_call_id()
+        record = kill_registry.register_pending(
+            call_id,
+            target.name,
+            dict(event.args),
+            agent_id=agent_id,
+        )
+        if not state.add_active(record):
+            kill_registry.request_kill(call_id, state.cancel_reason() or "cancelled")
+            kill_registry.finish_call(call_id, expected_record=record)
+            return None
+        return record
+
+    def _discard_pending_record(self, record: Any) -> None:
+        """Retire and finalize a pre-registered record that never ran."""
+        from wichy.tools import kill_registry
+
+        if record is None:
+            return
+        try:
+            kill_registry.finish_call(record.tool_call_id, expected_record=record)
+        except BaseException:
+            pass
+
     def _start_worker(
         self,
         event: Event,
@@ -428,12 +569,19 @@ class CodeModeTool(BaseTool):
         by_name: dict[str, BaseTool],
         state: RunState,
         agent_id: str,
+        model: Optional[str],
+        sandbox: Sandbox,
+        record: Any = None,
+        scope: Any = None,
     ) -> None:
         """Start one independent daemon worker; publish its completion callback."""
 
         def work() -> None:
             try:
                 if state.is_cancelled():
+                    if record is not None:
+                        state.retire_active(record)
+                        self._discard_pending_record(record)
                     result = _call_result(
                         ok=False,
                         error={
@@ -447,8 +595,20 @@ class CodeModeTool(BaseTool):
                         ),
                     )
                 else:
-                    result = self._dispatch(by_name, event, agent_id, state)
+                    result = self._dispatch(
+                        by_name,
+                        event,
+                        agent_id,
+                        state,
+                        model,
+                        sandbox,
+                        record,
+                        scope,
+                    )
             except Exception as exc:
+                if record is not None:
+                    state.retire_active(record)
+                    self._discard_pending_record(record)
                 result = _call_result(
                     ok=False,
                     error={"type": type(exc).__name__, "message": _safe_msg(exc)},
@@ -473,22 +633,25 @@ class CodeModeTool(BaseTool):
 
     # -- internals ---------------------------------------------------------
 
-    def _script_table(self) -> list[BaseTool]:
-        # ONLY is a model-facing control, not an API control: with no recorded
-        # list (e.g. a direct server execute) the table is empty and never falls
-        # back to the registry. During server execution only YES is reachable,
-        # so an ONLY tool can never be nested through the API.
-        from wichy.tools.codemode.access import (
-            get_final_tools,
-            script_table,
-            server_execution_active,
-        )
+    def _scope(self) -> Any:
+        scope = current_scope()
+        if scope is None:
+            return None
+        if server_execution_active() and not scope.server_execution:
+            scope = ExecutionScope(
+                tools=scope.tools,
+                policy=scope.policy,
+                server_execution=True,
+                model=scope.model,
+            )
+        return scope
 
-        return [
-            t
-            for t in script_table(get_final_tools() or [], server_execution_active())
-            if t is not self
-        ]
+    def _script_table(self) -> list[BaseTool]:
+        scope = self._scope()
+        if scope is None:
+            raise LookupError("missing final-tool scope")
+        catalog = build_script_catalog(scope.tools, scope.server_execution)
+        return [entry.tool for entry in catalog]
 
     def _describe(self, name: str, entries: list[_ScriptEntry]) -> CallResult:
         """Resolve metadata for one script alias or original name.
@@ -499,9 +662,7 @@ class CodeModeTool(BaseTool):
         every unique script alias, then the first entry owning an original
         name. Unknown / unselected / no-access names fail identically.
         """
-        from wichy.tools.codemode.metadata import build_description
-
-        target: Optional[_ScriptEntry] = None
+        target = None
         for entry in entries:
             if entry.script_name == name:
                 target = entry
@@ -537,6 +698,10 @@ class CodeModeTool(BaseTool):
         event: Event,
         agent_id: str,
         state: RunState,
+        model: Optional[str] = None,
+        sandbox: Optional[Sandbox] = None,
+        record: Any = None,
+        scope: Any = None,
     ) -> CallResult:
         from wichy.tools import kill_registry
 
@@ -551,24 +716,20 @@ class CodeModeTool(BaseTool):
                 status=CallStatus.UNKNOWN_TOOL,
             )
 
-        # A globally unique id is registered before the daemon worker starts,
-        # so a kill can arrive at any point in the call's life. The record is
-        # tracked by identity in the run state for timeout/cancel targeting.
-        call_id = kill_registry.generate_tool_call_id()
-        record = kill_registry.register_pending(
-            call_id,
-            target.name,
-            dict(event.args),
-            agent_id=agent_id,
-        )
-        if not state.add_active(record):
-            kill_registry.request_kill(call_id, state.cancel_reason() or "cancelled")
-            kill_registry.finish_call(call_id, expected_record=record)
-            return _call_result(
-                ok=False,
-                error={"type": "Cancelled", "message": "cancelled"},
-                status=CallStatus.CANCELLED,
-            )
+        if record is None:
+            # Standalone/direct caller: register here. The coordinator path
+            # always pre-registers on its thread and passes the record in.
+            record = self._register_nested_call(target, event, agent_id, state)
+            if record is None:
+                return _call_result(
+                    ok=False,
+                    error={"type": "Cancelled", "message": "cancelled"},
+                    status=CallStatus.CANCELLED,
+                )
+        # The record was registered before this worker started, so a kill can
+        # arrive at any point in the call's life. It is tracked by identity in
+        # the run state for timeout/cancel targeting.
+        call_id = record.tool_call_id
         attached = False
         try:
             attached = kill_registry.attach_thread(record, threading.current_thread())
@@ -580,12 +741,16 @@ class CodeModeTool(BaseTool):
                     status=CallStatus.CANCELLED,
                 )
             try:
-                value = target.validate_and_execute(
-                    **event.args,
-                    _registry_record=record,
-                    _agent_id=agent_id,
-                    _can_query_results=False,
-                )
+                extra: dict[str, Any] = {
+                    "_registry_record": record,
+                    "_agent_id": agent_id,
+                    "_can_query_results": False,
+                }
+                if model is not None:
+                    extra["_model_str"] = model
+                scope_ctx = scope_context(scope) if scope is not None else nullcontext()
+                with scope_ctx:
+                    value = target.validate_and_execute(**event.args, **extra)
             except Exception as exc:  # host fault: reject the Promise
                 return _call_result(
                     ok=False,

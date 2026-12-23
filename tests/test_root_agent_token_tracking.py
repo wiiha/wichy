@@ -601,9 +601,6 @@ class TestReasoningPersistence:
 
     def test_reasoning_appended_to_context(self):
         """When assistant response has reasoning, it is appended to context."""
-        from unittest.mock import MagicMock
-        from wichy.root_agent.root_agent import RootAgent
-        from wichy.tools.base import BaseTool, ParametersModel
 
         class MockToolParams(ParametersModel):
             pass
@@ -653,9 +650,6 @@ class TestReasoningPersistence:
 
     def test_reasoning_not_present_when_none(self):
         """When assistant response has no reasoning, key should not appear."""
-        from unittest.mock import MagicMock
-        from wichy.root_agent.root_agent import RootAgent
-        from wichy.tools.base import BaseTool, ParametersModel
 
         class MockToolParams(ParametersModel):
             pass
@@ -875,7 +869,7 @@ class TestSite1Deferral:
         final_response = self._mock_response("Here is the final answer.", 500)
         calls = []
 
-        def fake_tool_call(tools, item, inject_model_str=False):
+        def fake_tool_call(tools, item, inject_model_str=False, scope=None):
             tool_entry = {
                 "role": "tool",
                 "tool_call_id": item.id,

@@ -152,3 +152,49 @@ def test_glob_tool_patterns_parse_as_two_entries(isolated_dirs):
     )
     result = _load_sub_agents_from_single_dir(local_dir)
     assert result["agent"].tools == ["render_get_*", "render_list_*"]
+
+
+def test_enable_codemode_strict_frontmatter_parsing(isolated_dirs):
+    """Only case-insensitive 'true' enables Code Mode; all other values disable it."""
+    _home_dir, local_dir = isolated_dirs
+    local_dir.mkdir(parents=True)
+    cases = {
+        "true": True,
+        "True": True,
+        "TRUE": True,
+        "true ": True,
+        "false": False,
+        "False": False,
+        "1": False,
+        "yes": False,
+        "on": False,
+        "": False,
+        "enabled": False,
+    }
+    for index, value in enumerate(cases):
+        name = f"agent-{index}"
+        (local_dir / f"{name}.md").write_text(
+            f"---\nname: {name}\ndescription: d\nenable_codemode: {value}\n---\nbody\n"
+        )
+    (local_dir / "missing.md").write_text(
+        "---\nname: missing\ndescription: d\n---\nbody\n"
+    )
+    result = _load_sub_agents_from_single_dir(local_dir)
+    for index, (value, expected) in enumerate(cases.items()):
+        assert result[f"agent-{index}"].enable_codemode is expected, value
+    assert result["missing"].enable_codemode is False
+
+
+def test_enable_codemode_wholesale_override_does_not_inherit(isolated_dirs):
+    home_dir, local_dir = isolated_dirs
+    home_dir.mkdir(parents=True)
+    local_dir.mkdir(parents=True)
+    (home_dir / "agent.md").write_text(
+        "---\nname: override-cm\ndescription: home\nenable_codemode: true\n---\nbody\n"
+    )
+    (local_dir / "agent.md").write_text(
+        "---\nname: override-cm\ndescription: local\n---\nbody\n"
+    )
+    result = load_sub_agents_from_dirs()
+    assert result["override-cm"].description == "local"
+    assert result["override-cm"].enable_codemode is False

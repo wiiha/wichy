@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from wichy.context.handler import ContextHandler, context_from_file
 from wichy.hooks.context_access import get_active_context, set_active_context
+from wichy.tools.task import TaskAgent
+from wichy.tools.task.base import TaskAgentDefinitionBase
 from wichy.tools.task_tool import TaskAgentTool
 
 
@@ -30,7 +33,6 @@ def test_task_agent_lineage_log_written(tmp_path: Path, monkeypatch):
     tool = TaskAgentTool()
 
     # Patch the TaskAgent class so run() returns immediately.
-    from wichy.tools.task import TaskAgent
 
     with patch.object(TaskAgent, "run", return_value="done"):
         tool.execute(
@@ -60,7 +62,6 @@ def test_task_agent_lineage_survives_reload(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     tool = TaskAgentTool()
-    from wichy.tools.task import TaskAgent
 
     with patch.object(TaskAgent, "run", return_value="done"):
         tool.execute(
@@ -86,7 +87,6 @@ def test_task_agent_starts_without_active_context(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     tool = TaskAgentTool()
-    from wichy.tools.task import TaskAgent
 
     with patch.object(TaskAgent, "run", return_value="done"):
         tool.execute(
@@ -122,3 +122,44 @@ def test_task_agent_unknown_type_still_logs(tmp_path: Path, monkeypatch):
         log for log in root_ctx.logs if log.get("event") == "task_agent_started"
     ]
     assert len(log_entries) == 0
+
+
+def test_task_tool_preserves_direct_model_dispatch(tmp_path: Path, monkeypatch):
+    """TaskAgentTool still forwards the direct model_str to TaskAgent."""
+
+    captured: dict = {}
+
+    class SpyTaskAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.model_str = kwargs["model"]
+            self.context = SimpleNamespace(custom_suffix="spy-agent-000000")
+
+        def pre_register(self):
+            return self.context.custom_suffix
+
+        def run(self):
+            return "done"
+
+    monkeypatch.setattr("wichy.tools.task_tool.TaskAgent", SpyTaskAgent)
+    monkeypatch.setattr(
+        "wichy.tools.task_tool.TASK_AGENT_DEFS",
+        {
+            "model-agent": TaskAgentDefinitionBase(
+                name="model-agent",
+                description="model dispatch",
+                system_prompt="You are a test agent.",
+            )
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    set_active_context(None)
+    result = TaskAgentTool().execute(
+        description="model test",
+        prompt="say hello",
+        subagent_type="model-agent",
+        max_turns=2,
+        model_str="ollama/direct-model",
+    )
+    assert result == "done"
+    assert captured["model"] == "ollama/direct-model"

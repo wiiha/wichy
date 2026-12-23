@@ -10,7 +10,16 @@ from wichy.agent.core import AgentCore
 from wichy.constants import ROLE_TOOL
 from wichy.llm_backend import called_tool, function
 from wichy.tools.base import BaseTool, ParametersModel
-from wichy.tools.codemode.access import CodeModeAccess
+from wichy.tools.codemode.access import (
+    CodeModeAccess,
+    CodeModePolicy,
+    build_scope,
+    scope_context,
+)
+from wichy.tools.execution import child_scope, current_scope, require_same_tools
+from wichy.root_agent.root_agent import RootAgent
+from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
+from wichy.tools.codemode.tool import CodeModeTool
 
 
 class ConcreteAgent(AgentCore):
@@ -34,6 +43,20 @@ class ConcreteAgent(AgentCore):
 
     def _log_dict(self, data) -> None:
         pass
+
+
+class _PolicyAgent(ConcreteAgent):
+    """Concrete agent whose scope uses a captured Code Mode policy."""
+
+    def _execution_scope(self, tools):
+
+        scope = child_scope(
+            current_scope(),
+            tools,
+            policy=getattr(self, "_tool_policy", None),
+            model=self.model_str,
+        )
+        return require_same_tools(scope, self.tools)
 
 
 class TestAgentCoreName:
@@ -364,6 +387,63 @@ class TestAgentCoreGetToolDefinitions:
         # Result depends on tools list - empty list returns empty definitions
         assert result == []
 
+    def test_root_agents_get_codemode_indexes_for_their_own_final_tools(
+        self, tmp_path, monkeypatch
+    ):
+        """Two root agents expose only their own YES/ONLY script index entries."""
+
+        monkeypatch.chdir(tmp_path)
+
+        class ScopedTool(BaseTool):
+            description = "scoped test tool"
+            parameters_model = ParametersModel
+
+            def __init__(self, name: str, access: CodeModeAccess) -> None:
+                self.name = name
+                self.codemode = access
+
+            def execute(self, **kwargs) -> str:
+                return "ok"
+
+        alpha_yes = ScopedTool("alpha_yes", CodeModeAccess.YES)
+        alpha_only = ScopedTool("alpha_only", CodeModeAccess.ONLY)
+        beta_yes = ScopedTool("beta_yes", CodeModeAccess.YES)
+        beta_only = ScopedTool("beta_only", CodeModeAccess.ONLY)
+
+        alpha = RootAgent(
+            model_str="test-model",
+            tools=[_CoreProvider(), alpha_yes, alpha_only],
+            print_info_lines=False,
+        )
+        beta = RootAgent(
+            model_str="test-model",
+            tools=[_CoreProvider(), beta_yes, beta_only],
+            print_info_lines=False,
+        )
+
+        alpha_defs = {
+            item["function"]["name"]: item for item in alpha._get_tool_definitions()
+        }
+        beta_defs = {
+            item["function"]["name"]: item for item in beta._get_tool_definitions()
+        }
+
+        assert set(alpha_defs) == {"core_provider", "alpha_yes"}
+        assert set(beta_defs) == {"core_provider", "beta_yes"}
+
+        alpha_desc = alpha_defs["core_provider"]["function"]["description"]
+        beta_desc = beta_defs["core_provider"]["function"]["description"]
+
+        assert alpha_desc != beta_desc
+        assert "- alpha_yes [YES]" in alpha_desc
+        assert "- alpha_only [ONLY]" in alpha_desc
+        assert "beta_yes" not in alpha_desc
+        assert "beta_only" not in alpha_desc
+        assert "- beta_yes [YES]" in beta_desc
+        assert "- beta_only [ONLY]" in beta_desc
+        assert "alpha_yes" not in beta_desc
+        assert "alpha_only" not in beta_desc
+
 
 # =============================================================================
 # MRO-AWARE TESTS - signature compatibility between _handle_tools_base and _tool_call
@@ -683,8 +763,6 @@ class TestRootAgentInheritance:
         Test that RootAgent.handle_tools can call _handle_tools_base with
         inject_model_str=True without TypeError.
         """
-        from unittest.mock import patch, MagicMock
-        from wichy.root_agent.root_agent import RootAgent
 
         # Create a minimal RootAgent with mocked dependencies
         mock_context = MagicMock()
@@ -742,8 +820,6 @@ class TestTaskAgentInheritance:
         Test that TaskAgent._handle_tools can call _handle_tools_base with
         inject_model_str=True without TypeError.
         """
-        from unittest.mock import patch
-        from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
 
         # Create a minimal task agent definition
         definition = TaskAgentDefinitionBase(
@@ -884,7 +960,7 @@ class _CoreParams(ParametersModel):
     pass
 
 
-class _CoreProvider(BaseTool):
+class _CoreProvider(CodeModeTool):
     name = "core_provider"
     description = "marked Code Mode provider"
     parameters_model = _CoreParams
@@ -932,20 +1008,154 @@ def test_tool_call_direct_only_executes_without_provider():
 
 
 def test_tool_call_direct_only_rejected_with_usable_provider():
+
     tool = _CoreOnly()
-    result, multimodal = ConcreteAgent()._tool_call(
-        [tool, _CoreProvider()], _core_call(tool.name)
-    )
+    provider = _CoreProvider()
+    agent = _PolicyAgent()
+    agent.tools = [tool, provider]
+    agent._tool_policy = CodeModePolicy(True)
+    result, multimodal = agent._tool_call([tool, provider], _core_call(tool.name))
+    assert tool.called is False
+    assert 'There is no tool called "core_only"' in result["content"]
+    assert multimodal is None
+
+
+def test_tool_call_recovers_from_mismatched_ambient_scope_with_captured_policy():
+
+    tool = _CoreOnly()
+    provider = _CoreProvider()
+    agent = _PolicyAgent()
+    agent.tools = [tool, provider]
+    agent._tool_policy = CodeModePolicy(True)
+    stale_scope = build_scope([_CoreOnly()], provider_present=False)
+    with scope_context(stale_scope):
+        result, multimodal = agent._tool_call([tool, provider], _core_call(tool.name))
     assert tool.called is False
     assert 'There is no tool called "core_only"' in result["content"]
     assert multimodal is None
 
 
 def test_tool_call_direct_only_executes_with_unavailable_provider():
+
     tool = _CoreOnly()
-    result, multimodal = ConcreteAgent()._tool_call(
-        [tool, _CoreProvider(available=False)], _core_call(tool.name)
-    )
+    provider = _CoreProvider(available=False)
+    agent = _PolicyAgent()
+    agent.tools = [tool, provider]
+    agent._tool_policy = CodeModePolicy(False)
+    result, multimodal = agent._tool_call([tool, provider], _core_call(tool.name))
     assert tool.called is True
     assert result["content"] == "ran"
     assert multimodal is None
+
+
+def test_parallel_tool_calls_keep_explicit_scope_snapshot():
+
+    seen = []
+
+    class ScopeTool(BaseTool):
+        name = "scope_probe"
+        description = "probe"
+        parameters_model = ParametersModel
+        codemode = CodeModeAccess.YES
+
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.name = label
+
+        def execute(self, **kwargs) -> str:
+            scope = current_scope()
+            seen.append(
+                (
+                    self.label,
+                    scope.policy.provider_present if scope else None,
+                    scope.model if scope else None,
+                )
+            )
+            return "ok"
+
+    agent = _PolicyAgent()
+    agent.context = []
+    agent.model_str = "model-current"
+    t1, t2 = ScopeTool("one"), ScopeTool("two")
+    agent.tools = [t1, t2]
+    agent._tool_policy = CodeModePolicy(True)
+    calls = [
+        called_tool(
+            id="p1", type="function", function=function(name="one", arguments="{}")
+        ),
+        called_tool(
+            id="p2", type="function", function=function(name="two", arguments="{}")
+        ),
+    ]
+    response = Mock()
+    response.finish_reason = "tool_calls"
+    response.content = ""
+    response.reasoning = None
+    response.tool_calls = calls
+
+    agent._handle_tools_base([t1, t2], response)
+    assert sorted(seen) == [
+        ("one", True, "model-current"),
+        ("two", True, "model-current"),
+    ]
+
+
+def test_root_scope_model_is_current_while_provider_snapshot_is_immutable(
+    tmp_path, monkeypatch
+):
+
+    monkeypatch.chdir(tmp_path)
+
+    class Provider(BaseTool):
+        name = "prov"
+        description = "provider"
+        parameters_model = ParametersModel
+        provides_codemode = True
+
+        @classmethod
+        def is_available(cls) -> bool:
+            return True
+
+        def execute(self, **kwargs) -> str:
+            return "ok"
+
+    root = RootAgent(model_str="first", tools=[Provider()], print_info_lines=False)
+    assert root.provider_present is True
+    first = root._execution_scope(root.tools)
+    assert first.model == "first"
+    root.model_str = "second"
+    second = root._execution_scope(root.tools)
+    assert second.model == "second"
+    assert second.policy.provider_present is True
+    assert second.policy is first.policy
+
+
+def test_root_scope_reuses_captured_snapshot_without_rechecking_availability(
+    tmp_path, monkeypatch
+):
+
+    monkeypatch.chdir(tmp_path)
+
+    class Provider(BaseTool):
+        name = "prov"
+        description = "provider"
+        parameters_model = ParametersModel
+        provides_codemode = True
+
+        def __init__(self) -> None:
+            self.available = True
+
+        def is_available(self) -> bool:
+            return self.available
+
+        def execute(self, **kwargs) -> str:
+            return "ok"
+
+    provider = Provider()
+    root = RootAgent(model_str="m", tools=[provider], print_info_lines=False)
+    first = root._execution_scope(root.tools)
+    provider.available = False
+    second = root._execution_scope(root.tools)
+    assert first.policy.provider_present is True
+    assert second.policy.provider_present is True
+    assert second.policy is first.policy

@@ -2,11 +2,17 @@
 Test cases for the require_human_verification decorator.
 """
 
+import json
+import threading
+from unittest.mock import MagicMock, patch
+
 import pytest
-from unittest.mock import patch
 
 import wichy.tools.human_verification as hv
 from wichy.config.settings import settings
+from wichy.tools import kill_registry
+from wichy.tools.base import BaseTool, ParametersModel
+from wichy.tools.task.base import TaskAgent, TaskAgentDefinitionBase
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -387,3 +393,235 @@ class TestBlockOnDecorator:
         result = tool.execute("ls")
         assert result == "ran: ls"
         assert _call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Record-bound direct-call verification grants
+# ---------------------------------------------------------------------------
+
+
+class _VerifyParams(ParametersModel):
+    command: str = "x"
+
+
+class _DecoratedDanger(BaseTool):
+    name = "verification_danger"
+    description = "A verification-required tool"
+    parameters_model = _VerifyParams
+
+    def __init__(self):
+        self.calls = 0
+
+    @hv.require_human_verification
+    def execute(self, **kwargs):
+        self.calls += 1
+        return "danger-ran"
+
+
+class _OuterTool(BaseTool):
+    name = "verification_outer"
+    description = "Runs a nested action under its own record"
+    parameters_model = _VerifyParams
+
+    def __init__(self, action=None):
+        self.action = action
+
+    def execute(self, **kwargs):
+        return self.action() if self.action is not None else "ok"
+
+
+@pytest.fixture(autouse=True)
+def _clean_grant_state():
+    kill_registry._reset_for_tests()
+    hv.PIPELINE_MODE = False
+    settings.skip_human_verification = False
+    yield
+    kill_registry._reset_for_tests()
+    hv.PIPELINE_MODE = False
+    settings.skip_human_verification = False
+
+
+class TestRecordBoundVerificationGrant:
+    def test_direct_grant_skips_prompt_on_own_record(self):
+        tool = _DecoratedDanger()
+
+        with patch.object(hv, "prompt_session") as mock_session:
+            result = tool.validate_and_execute(command="x", _verification_granted=True)
+
+        assert result == "danger-ran"
+        assert tool.calls == 1
+        mock_session.prompt.assert_not_called()
+        assert kill_registry.current_record() is None
+
+    def test_non_true_grant_is_not_accepted(self):
+        tool = _DecoratedDanger()
+
+        with patch.object(hv, "prompt_session") as mock_session:
+            mock_session.prompt.return_value = "n"
+            result = tool.validate_and_execute(command="x", _verification_granted=1)
+
+        assert tool.calls == 0
+        assert "denied" in result.lower()
+        assert mock_session.prompt.call_count == 1
+
+    def test_same_thread_descendant_does_not_inherit_grant(self):
+        inner = _DecoratedDanger()
+        observed = {}
+
+        def action():
+            outer = kill_registry.current_record()
+            observed["outer_before"] = outer.verification_granted
+            result = inner.validate_and_execute(command="x")
+            observed["outer_after"] = (
+                kill_registry.current_record().verification_granted
+            )
+            return result
+
+        outer = _OuterTool(action)
+        with patch.object(hv, "prompt_session") as mock_session:
+            mock_session.prompt.return_value = "n"
+            result = outer.validate_and_execute(command="x", _verification_granted=True)
+
+        assert inner.calls == 0
+        assert "denied" in result.lower()
+        assert observed == {"outer_before": True, "outer_after": True}
+        assert mock_session.prompt.call_count == 1
+
+    def test_child_thread_does_not_inherit_grant(self):
+        inner = _DecoratedDanger()
+        box = {}
+
+        def action():
+            thread = threading.Thread(
+                target=lambda: box.setdefault(
+                    "result", inner.validate_and_execute(command="x")
+                )
+            )
+            thread.start()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            return box["result"]
+
+        outer = _OuterTool(action)
+        with patch.object(hv, "prompt_session") as mock_session:
+            mock_session.prompt.return_value = "n"
+            result = outer.validate_and_execute(command="x", _verification_granted=True)
+
+        assert inner.calls == 0
+        assert "denied" in result.lower()
+        assert mock_session.prompt.call_count == 1
+
+    def test_parallel_call_does_not_inherit_grant(self):
+        granted = _DecoratedDanger()
+        plain = _DecoratedDanger()
+        results = {}
+        barrier = threading.Barrier(2)
+
+        def run_granted():
+            barrier.wait(timeout=5)
+            results["granted"] = granted.validate_and_execute(
+                command="x", _verification_granted=True
+            )
+
+        def run_plain():
+            barrier.wait(timeout=5)
+            results["plain"] = plain.validate_and_execute(command="x")
+
+        with patch.object(hv, "prompt_session") as mock_session:
+            mock_session.prompt.return_value = "n"
+            threads = [
+                threading.Thread(target=run_granted),
+                threading.Thread(target=run_plain),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+
+        assert results["granted"] == "danger-ran"
+        assert granted.calls == 1
+        assert plain.calls == 0
+        assert "denied" in results["plain"].lower()
+        assert mock_session.prompt.call_count == 1
+
+    def test_active_grant_does_not_change_pipeline_mode(self):
+        tool = _DecoratedDanger()
+        hv.PIPELINE_MODE = True
+
+        with patch.object(hv, "prompt_session") as mock_session:
+            result = tool.validate_and_execute(command="x", _verification_granted=True)
+
+        assert tool.calls == 0
+        assert "pipeline mode" in result.lower()
+        mock_session.prompt.assert_not_called()
+
+    def test_direct_grant_does_not_mutate_global_settings(self):
+        observed = {}
+        outer = _OuterTool(
+            lambda: observed.setdefault("skip", settings.skip_human_verification)
+            or "ok"
+        )
+
+        result = outer.validate_and_execute(command="x", _verification_granted=True)
+
+        assert result == "ok"
+        assert observed["skip"] is False
+        assert settings.skip_human_verification is False
+
+    def test_descendant_task_call_does_not_inherit_grant(self, monkeypatch, tmp_path):
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(TaskAgent, "_emit_event", lambda self, *a, **k: None)
+        inner = _DecoratedDanger()
+        definition = TaskAgentDefinitionBase(
+            name="verification-task",
+            description="A descendant task",
+            tools=["verification_danger"],
+            system_prompt="You are a test agent.",
+        )
+        agent = TaskAgent(
+            agent_definition=definition,
+            prompt="Run the tool.",
+            model="test/model",
+            all_tools_not_instantiated=[inner],
+            max_turns=2,
+        )
+
+        first = MagicMock()
+        first.message = MagicMock()
+        first.message.content = "calling tool"
+        first.message.reasoning = None
+        item = MagicMock()
+        item.id = "call-task-inner"
+        item.function.name = "verification_danger"
+        item.function.arguments = json.dumps({"command": "x"})
+        first.message.tool_calls = [item]
+        first.message.finish_reason = "tool_calls"
+        second = MagicMock()
+        second.message = MagicMock()
+        second.message.content = "done"
+        second.message.reasoning = None
+        second.message.tool_calls = None
+        second.message.finish_reason = "stop"
+        responses = iter([first, second])
+        monkeypatch.setattr(
+            "wichy.tools.task.base.call", lambda *a, **k: next(responses)
+        )
+
+        outer_record = kill_registry.register("call-task-grant", "task", {})
+        outer_record.verification_granted = True
+        previous = kill_registry.current_record()
+        kill_registry.set_current_record(outer_record)
+        try:
+            with patch.object(hv, "prompt_session") as mock_session:
+                mock_session.prompt.return_value = "n"
+                result = agent.run()
+        finally:
+            kill_registry.set_current_record(previous)
+            kill_registry.finish_call("call-task-grant", expected_record=outer_record)
+
+        assert result == "done"
+        assert inner.calls == 0
+        assert mock_session.prompt.call_count == 1
+        assert outer_record.verification_granted is True

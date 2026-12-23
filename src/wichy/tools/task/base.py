@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from pathlib import Path
 import sys
-from typing import Callable, Dict, List, NamedTuple, Optional, Union, cast
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union, cast
 import fnmatch
 import threading
 
@@ -28,6 +28,19 @@ from wichy.llm_backend import (
 from wichy.tools import get_tool_definitions
 from wichy.tools import kill_registry
 from wichy.tools.base import BaseTool
+from wichy.tools.codemode.access import capture_policy
+from wichy.tools.execution import (
+    child_scope,
+    current_scope,
+    enter_scope,
+    exit_scope,
+    require_same_tools,
+)
+from wichy.tools.task.codemode import (
+    add_opted_in_codemode,
+    is_codemode_name,
+    remove_codemode_providers,
+)
 from wichy.tool_manager import _matches_tool_patterns
 
 console_task_agents = Console(quiet=True)
@@ -165,10 +178,24 @@ class TaskAgentDefinitionBase(BaseModel):
     not_tools: list[str] | None = None
     system_prompt: str
     include_env_info: bool = False
+    enable_codemode: bool = False
     model: Optional[str] = None
 
 
 class TaskAgent(AgentCore):
+    @property
+    def provider_present(self) -> bool:
+        return self._tool_policy.provider_present
+
+    def _execution_scope(self, tools: List[BaseTool]) -> Any:
+        scope = child_scope(
+            current_scope(),
+            tools,
+            policy=self._tool_policy,
+            model=self.model_str,
+        )
+        return require_same_tools(scope, self.tools)
+
     def __init__(
         self,
         agent_definition: TaskAgentDefinitionBase,
@@ -204,6 +231,8 @@ class TaskAgent(AgentCore):
         for t in all_tools_not_instantiated:
             tools.append(t if isinstance(t, BaseTool) else t())
 
+        tools = remove_codemode_providers(tools)
+
         allowed_tools = agent_definition.tools
         if allowed_tools is not None and len(allowed_tools) > 0:
             new_tools = []
@@ -212,6 +241,8 @@ class TaskAgent(AgentCore):
                     new_tools.append(tool)
 
             for tool_name in allowed_tools:
+                if is_codemode_name(tool_name):
+                    continue
                 if not any(
                     fnmatch.fnmatch(t.name.lower(), tool_name.strip().lower())
                     for t in tools
@@ -221,16 +252,19 @@ class TaskAgent(AgentCore):
                     )
             tools = new_tools
 
-        if agent_definition.not_tools and len(agent_definition.not_tools) > 0:
-            new_tools = []
-            for tool in tools:
-                if _matches_tool_patterns(tool.name, agent_definition.not_tools):
-                    # listed as tool to skip
-                    continue
-                new_tools.append(tool)
-            tools = new_tools
+        not_tools = agent_definition.not_tools
+        if not_tools is not None and len(not_tools) > 0:
+            tools = [
+                tool
+                for tool in tools
+                if not _matches_tool_patterns(tool.name, not_tools)
+            ]
+
+        tools = add_opted_in_codemode(tools, agent_definition, _matches_tool_patterns)
 
         self.tools = tools
+
+        self._tool_policy = capture_policy(tools)
 
         system_prompt = preprocess_prompt(
             prompt=agent_definition.system_prompt,
@@ -454,12 +488,20 @@ class TaskAgent(AgentCore):
             _TASK_AGENT_HISTORY[agent_id] = entry
 
     def _process(self, line=""):
+        scope = self._execution_scope(self.tools)
+        token = enter_scope(scope)
+        try:
+            return self._process_inner(line)
+        finally:
+            exit_scope(token)
+
+    def _process_inner(self, line=""):
 
         try:
             tools = self.tools
             if line != "":
                 self.context.add(role=ROLE_USER, content=line)
-            tool_defs = get_tool_definitions(tools)
+            tool_defs = get_tool_definitions(tools, self._execution_scope(tools))
 
             # --- stop / steer hook before initial call ---
             if self._stop_event.is_set():

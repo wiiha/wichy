@@ -109,6 +109,7 @@ class FakeSandbox(Sandbox):
         self._has_value = has_value
         self.received: list[CallResult] = []
         self.describe_received: list[CallResult] = []
+        self.search_received: list[CallResult] = []
 
     def run(
         self, code: str, table: list[str], limits: Limit, state: RunState
@@ -138,6 +139,7 @@ class FakeSandbox(Sandbox):
         state: RunState,
         on_call: Any,
         on_describe: Optional[Any] = None,
+        on_search: Optional[Any] = None,
     ) -> Iterator[Event]:
         for ev in self._events:
             if ev.kind == "call":
@@ -167,6 +169,18 @@ class FakeSandbox(Sandbox):
                     raise AssertionError("describe event but no on_describe handler")
                 sent = _await_describe(on_describe, ev)
                 self.describe_received.append(sent)
+            elif ev.kind == "search":
+                if on_search is None:
+                    raise AssertionError("search event but no on_search handler")
+                sent = on_search(ev)
+                if not isinstance(sent, CallResult):
+                    sent = CallResult(
+                        ok=False,
+                        error={"type": "Bridge", "message": "no search result"},
+                        result_kind="search",
+                    )
+                sent.result_kind = "search"
+                self.search_received.append(sent)
             else:
                 yield ev
         last = self.received[-1] if self.received else None
