@@ -45,6 +45,9 @@ Slash Command Hooks (custom commands and observers):
               Typically used in @session_start to seed project instructions or reminders.
 """
 
+from datetime import datetime
+from pathlib import Path
+
 from wichy.hooks import (
     # Tool hooks
     pre_tool, post_tool,
@@ -128,10 +131,25 @@ from wichy.hooks import (
 #         return HookResult.deny("/reset needs explicit confirmation")
 #     return HookResult.approve()
 
-# @post_slash_command()
-# def audit_every_command(ctx: HookContext) -> HookResult:
-#     """Audit trail: observe every command result (side effects only)."""
-#     print(f"[dim]{ctx.event_data['command']} -> done[/dim]")
+# @pre_slash_command()
+# def log_slash_command(ctx: HookContext) -> HookResult:
+#     """Append every received slash command to the local log."""
+#     log_file = Path.cwd() / ".wichy" / "slash_commands.log"
+#     log_file.parent.mkdir(parents=True, exist_ok=True)
+#     with log_file.open("a", encoding="utf-8") as log:
+#         log.write(f"{datetime.now().isoformat()} {ctx.event_data[\'line\']}\\n")
+#     return HookResult.approve()
+
+# @post_slash_command(priority=90)
+# def log_slash_command_result(ctx: HookContext) -> HookResult:
+#     """Append every slash command result to the local log."""
+#     log_file = Path.cwd() / ".wichy" / "slash_commands.log"
+#     log_file.parent.mkdir(parents=True, exist_ok=True)
+#     with log_file.open("a", encoding="utf-8") as log:
+#         log.write(
+#             f"{datetime.now().isoformat()} {ctx.event_data[\'command\']} "
+#             f"result={ctx.output!r}\\n"
+#         )
 #     return HookResult.approve()
 
 # =============================================================================
